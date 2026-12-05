@@ -155,11 +155,8 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
         address // msgSender
     ) external view override onlySafe {
         ISafe _safe = safe;
-        uint256 nonce = _safe.nonce();
-        unchecked {
-            // Safe increments nonce prior to invoking checkTransaction.
-            nonce--;
-        }
+        // Safe increments nonce prior to invoking checkTransaction.
+        uint256 nonce = _safe.nonce() - 1;
         bytes32 txHash = SafeLib.getTransactionHash(
             _safe, to, value, data, operation, safeTxGas, baseGas, gasPrice, gasToken, refundReceiver, nonce
         );
@@ -216,6 +213,7 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
         }
     }
 
+    /// @dev Mirrors `_checkSafeConfiguration` without reverting so `supportsInterface` satisfies ERC-165.
     function _checkSafeConfigurationReturnBool(ISafe _safe) internal view returns (bool) {
         address singleton = _safe.masterCopy();
         if ((singleton != _SINGLETON_L1 && singleton != _SINGLETON_L2) || singleton.code.length == 0) {
@@ -231,10 +229,9 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
     }
 
     /// @dev Returns true iff `account` holds deployed non-0xef smart-contract bytecode.
-    ///      EIP-3541 permanently bans deploying contracts starting with 0xef (and EOF is not
-    ///      deployed or scheduled), while EIP-7702 writes `0xef0100 || target` to delegated EOAs.
-    ///      Treating all 0xef-prefixed code as non-contract fails closed for EIP-7702 and any
-    ///      future 0xef-prefixed EOA code designation.
+    ///      EIP-3541 forbids deploying contracts starting with 0xef, while EIP-7702 writes
+    ///      `0xef0100 || target` to delegated EOAs. Treating all 0xef-prefixed code as
+    ///      non-contract fails closed for delegated EOAs.
     function _isContract(address account) internal view returns (bool) {
         bytes memory code = account.code;
         return code.length != 0 && code[0] != 0xef;
@@ -276,14 +273,15 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
             if (v == 0) {
                 currentOwner = address(uint160(uint256(r)));
                 uint256 dataOffset = uint256(s);
-                if (dataOffset < staticEnd || dataOffset + 32 > signatures.length) {
-                    revert InvalidSignatureLength(signatures.length, dataOffset + 32);
+                if (dataOffset < staticEnd || signatures.length - 32 < dataOffset) {
+                    revert InvalidSignatureLength(signatures.length, dataOffset);
                 }
                 uint256 contractSigLen = uint256(bytes32(signatures[dataOffset:dataOffset + 32]));
-                uint256 contractSigEnd = dataOffset + 32 + contractSigLen;
-                if (contractSigEnd > signatures.length) {
-                    revert InvalidSignatureLength(signatures.length, contractSigEnd);
+                uint256 remainingAfterHeader = signatures.length - dataOffset - 32;
+                if (contractSigLen > remainingAfterHeader) {
+                    revert InvalidSignatureLength(remainingAfterHeader, contractSigLen);
                 }
+                uint256 contractSigEnd = dataOffset + 32 + contractSigLen;
                 if (contractSigEnd > safeSigsEnd) {
                     safeSigsEnd = contractSigEnd;
                 }

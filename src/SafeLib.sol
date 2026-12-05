@@ -4,7 +4,7 @@ pragma solidity =0.8.39;
 import {ISafe} from "@safe/interfaces/ISafe.sol";
 import {Enum} from "@safe/libraries/Enum.sol";
 
-/// @notice Legacy Safe v1.3.0 / v1.4.1 signature check interface (before v1.5.0 added `executor`).
+/// @notice Safe v1.3.0 and v1.4.1 signature check interface taking `(dataHash, data, signatures)`.
 interface ISafeLegacy {
     function checkSignatures(bytes32 dataHash, bytes memory data, bytes memory signatures) external view;
 }

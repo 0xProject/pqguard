@@ -123,8 +123,8 @@ contract PQFallbackHandlerLegacy is PQFallbackHandlerBase {
 }
 
 /// @notice PQ-protected ERC-1271 fallback handler for Safe v1.5.0.
-/// @dev Passes `executor = address(0)` to Safe v1.5.0 `checkSignatures` and omits the
-///      removed legacy `isValidSignature(bytes,bytes)` overload.
+/// @dev Passes `executor = address(0)` to Safe v1.5.0 `checkSignatures` and exposes only
+///      the standard `isValidSignature(bytes32,bytes)` overload.
 contract PQFallbackHandlerOnePointFive is PQFallbackHandlerBase {
     constructor(ISafe _safe, IPQGuardVerifier _guard) PQFallbackHandlerBase(_safe, _guard) {}
 
