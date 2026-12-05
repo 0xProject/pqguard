@@ -154,7 +154,7 @@ contract PQGuardTest is SafeTestBase {
         emit PQGuardBase.RootUpdated(wallets[0].addr, root1, 1);
         guard.setRoot(wallets[0].addr, root1, 1);
 
-        (bytes16 storedRoot, uint32 storedEpoch) = guard.pqKeys(wallets[0].addr);
+        (bytes16 storedRoot, uint32 storedEpoch) = guard.signerKey(wallets[0].addr);
         assertEq(storedRoot, root1);
         assertEq(storedEpoch, 1);
 
@@ -162,6 +162,15 @@ contract PQGuardTest is SafeTestBase {
         vm.prank(address(safe15));
         vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidEpoch.selector, wallets[0].addr, 1, 1));
         guard.setRoot(wallets[0].addr, root2, 1);
+
+        // Skipping ahead (e.g. +2 or uint32.max) reverts to prevent epoch-exhaustion DoS
+        vm.prank(address(safe15));
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidEpoch.selector, wallets[0].addr, 1, 3));
+        guard.setRoot(wallets[0].addr, root2, 3);
+
+        vm.prank(address(safe15));
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidEpoch.selector, wallets[0].addr, 1, type(uint32).max));
+        guard.setRoot(wallets[0].addr, root2, type(uint32).max);
 
         // Clearing root with nonzero epoch reverts
         vm.prank(address(safe15));
@@ -174,7 +183,7 @@ contract PQGuardTest is SafeTestBase {
         emit PQGuardBase.RootUpdated(wallets[0].addr, bytes16(0), 1);
         guard.setRoot(wallets[0].addr, bytes16(0), 0);
 
-        (storedRoot, storedEpoch) = guard.pqKeys(wallets[0].addr);
+        (storedRoot, storedEpoch) = guard.signerKey(wallets[0].addr);
         assertEq(storedRoot, bytes16(0));
         assertEq(storedEpoch, 1);
 
@@ -185,7 +194,7 @@ contract PQGuardTest is SafeTestBase {
 
         vm.prank(address(safe15));
         guard.setRoot(wallets[0].addr, root3, 2);
-        (storedRoot, storedEpoch) = guard.pqKeys(wallets[0].addr);
+        (storedRoot, storedEpoch) = guard.signerKey(wallets[0].addr);
         assertEq(storedRoot, root3);
         assertEq(storedEpoch, 2);
 

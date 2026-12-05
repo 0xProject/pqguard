@@ -9,16 +9,86 @@ import {Bgs127Verifier} from "./Bgs127Verifier.sol";
 import {IPQGuardVerifier, PQFallbackHandlerLegacy, PQFallbackHandlerOnePointFive} from "./PQFallbackHandler.sol";
 import {EvmVersionDummy, SafeLib} from "./SafeLib.sol";
 
-/// @notice Base Safe{Wallet} transaction guard enforcing OMNI-BGS-127 post-quantum signatures.
-/// @dev Deployed per Safe through a canonical CREATE2 factory. Each signer's 128-bit root and
-///      32-bit epoch pack into a single storage slot. Only the Safe itself may set or rotate roots.
-abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
-    using SafeLib for ISafe;
+/// @notice Single-slot packed storage word holding a signer's 128-bit OMNI-BGS-127 root and 32-bit
+///         epoch. Bits are packed only for storage; stack callers pass and return separate values.
+///
+///   bit  255                128 127     96 95                  0
+///       ┌──────────────────────┬──────────┬─────────────────────┐
+///       │   bytes16 root (16B) │ epoch(4B)│     zero (12B)      │
+///       └──────────────────────┴──────────┴─────────────────────┘
+type PackedSignerKey is bytes32;
 
-    struct PqKey {
-        bytes16 root;
-        uint32 epoch;
+/// @notice Bit-packing helpers for `PackedSignerKey`.
+library PackedSignerKeyLib {
+    function pack(bytes16 rootValue, uint32 epochValue) internal pure returns (PackedSignerKey) {
+        return PackedSignerKey.wrap(bytes32(rootValue) | (bytes32(uint256(epochValue)) << 96));
     }
+
+    function root(PackedSignerKey packed) internal pure returns (bytes16) {
+        return bytes16(PackedSignerKey.unwrap(packed));
+    }
+
+    function epoch(PackedSignerKey packed) internal pure returns (uint32) {
+        return uint32(uint256(PackedSignerKey.unwrap(packed)) >> 96);
+    }
+}
+
+/// @title PQGuardBase
+/// @notice Base Safe{Wallet} transaction guard requiring OMNI-BGS-127 post-quantum signatures from
+///         every non-contract signatory that has a registered root.
+///
+/// System Architecture
+/// -------------------
+/// One `PQGuard` instance binds immutably to one Safe proxy and is deployed through a canonical
+/// `CREATE2` factory so its constructor can predict the Safe singleton addresses without relying on
+/// unverified inputs. The constructor also deploys a paired, read-only `PQFallbackHandler` so the
+/// Safe can validate post-quantum `ERC-1271` signatures without forwarding fallback calls to this
+/// Guard.
+///
+///   1. Transaction execution (`Safe.execTransaction`):
+///      Safe increments `nonce`, verifies `threshold` standard Safe signatures (ascending owner
+///      order), and calls `PQGuard.checkTransaction`. This Guard recomputes `txHash` using
+///      `safe.nonce() - 1`, recovers the same `threshold` signatories, and verifies one
+///      `OMNI-BGS-127` signature per signatory that has a nonzero root (unless it is a deployed
+///      non-0xef contract signing via `v == 0` or `v == 1`). After execution, `checkAfterExecution`
+///      verifies that the Safe still points to a pinned singleton and an allowed fallback handler
+///      (skipping those checks if the Guard was just uninstalled so migration stays atomic).
+///   2. Root registration and rotation (`setRoot`):
+///      Callable exclusively by `safe` (`onlySafe`), never directly by a signer's EOA. Requiring
+///      `newEpoch == currentEpoch + 1` prevents both replaying past epochs and jumping near
+///      `type(uint32).max` to exhaust future rotations. Clearing a root (`newRoot == 0`,
+///      `newEpoch == 0`) keeps `currentEpoch` intact so re-enabling still advances to
+///      `currentEpoch + 1`.
+///   3. ERC-1271 message validation (`PQFallbackHandler` → `verifySignatures`):
+///      Safe's default `CompatibilityFallbackHandler` calls `safe.checkSignatures` without invoking
+///      the Guard, which would allow ECDSA-only `ERC-1271` forgery. The version-specific Guards
+///      reject `CompatibilityFallbackHandler` and accept the paired `PQFallbackHandler` instead.
+///
+/// Tail-Appended Signature Wire Layout
+/// -----------------------------------
+/// Safe validates the first `threshold ⋅ 65` static bytes and any `v == 0` dynamic contract
+/// signature chunks pointed to by `s`, and ignores trailing bytes. Post-quantum signatures are
+/// appended directly after Safe's payload in the same ascending owner order, with zero framing
+/// overhead and without shifting `v == 0` offsets:
+///
+///   ┌──────────────────────┬───────────────────────────┬──────────────────┬─────┬──────────────────┐
+///   │ Safe static headers  │ v == 0 dynamic payloads   │ PQ sig 0         │ ... │ PQ sig (k - 1)   │
+///   │ threshold ⋅ 65 B     │ (optional, 0+ bytes)      │ 1,332 B          │     │ 1,332 B          │
+///   └──────────────────────┴───────────────────────────┴──────────────────┴─────┴──────────────────┘
+///   0                staticEnd                    safeSignaturesEnd     postQuantumCursor   length
+///
+/// Contract Detection and EIP-7702
+/// -------------------------------
+/// Under EIP-3541, deployed contract bytecode cannot begin with `0xef`. Under EIP-7702, a delegated
+/// EOA holds `0xef0100 || target` (`code[0] == 0xef`), and an attacker with a broken ECDSA key can
+/// install a malicious `ERC-1271` delegate and sign with `v == 0`. `_isContract` treats all
+/// `0xef`-prefixed bytecode as non-contract so delegated EOAs cannot bypass post-quantum checks.
+/// Counterfactual contracts (empty code before deployment) with zero root skip checks both before
+/// and after deployment; even if a root was erroneously set before deployment, signing via `v == 0`
+/// or `v == 1` once deployed skips post-quantum verification once `_isContract` becomes true.
+abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
+    using PackedSignerKeyLib for PackedSignerKey;
+    using SafeLib for ISafe;
 
     event RootUpdated(address indexed signer, bytes16 indexed root, uint32 indexed epoch);
 
@@ -42,7 +112,7 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
     address internal immutable _SINGLETON_L1 = _predictCreate2(_singletonL1Inithash());
     address internal immutable _SINGLETON_L2 = _predictCreate2(_singletonL2Inithash());
 
-    address internal constant _NONEIP155_CREATE2_FACTORY = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
+    address internal constant _NON_EIP155_CREATE2_FACTORY = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
     address internal constant _SAFE_SINGLETON_FACTORY = 0x914d7Fec6aaC8cd542e72Bca78B30650d45643d7;
     address internal constant _ERC7955_CREATE2_FACTORY = 0xC0DEb853af168215879d284cc8B4d0A645fA9b0E;
     address internal constant _EIP7997_CREATE2_FACTORY = 0x0000000000000000000000000000000000000012;
@@ -56,48 +126,48 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
     bytes32 internal constant _SAFE_PROXY_1_5_CODEHASH =
         0x4e381985ca68b3e5d27b4425fa581c19cf33146d3f887a3cfca96f55528ea46f;
 
-    // `keccak256(type(EvmVersionDummy).creationCode)` under solc 0.8.39, London EVM, via-IR, runs=999999.
+    /// @dev `keccak256(type(EvmVersionDummy).creationCode)` under solc 0.8.39, London EVM, via-IR, runs = 999,999.
     bytes32 internal constant _EVM_VERSION_DUMMY_INITHASH =
         0x51d7dac6578ec3b856ad87ce631e3a5b9a3b271589fe6c831fd85cd093506e42;
 
-    mapping(address signer => PqKey) public pqKeys;
+    mapping(address signer => PackedSignerKey) internal _signerKeys;
 
     function _singletonL1Inithash() internal pure virtual returns (bytes32);
     function _singletonL2Inithash() internal pure virtual returns (bytes32);
     function _isSupportedProxyCodeHash(bytes32 safeCodeHash) internal pure virtual returns (bool);
-    function _deployFallbackHandler(ISafe _safe) internal virtual returns (address);
+    function _deployFallbackHandler(ISafe safe_) internal virtual returns (address);
 
     function _isSupportedFactory(address deployer) internal pure virtual returns (bool) {
-        return deployer == _NONEIP155_CREATE2_FACTORY || deployer == _SAFE_SINGLETON_FACTORY
+        return deployer == _NON_EIP155_CREATE2_FACTORY || deployer == _SAFE_SINGLETON_FACTORY
             || deployer == _ERC7955_CREATE2_FACTORY || deployer == _EIP7997_CREATE2_FACTORY;
     }
 
-    function _predictCreate2(bytes32 inithash) internal view virtual returns (address) {
+    function _predictCreate2(bytes32 initHash) internal view virtual returns (address) {
         return address(
-            uint160(uint256(keccak256(bytes.concat(bytes1(0xff), bytes20(uint160(msg.sender)), bytes32(0), inithash))))
+            uint160(uint256(keccak256(bytes.concat(bytes1(0xff), bytes20(uint160(msg.sender)), bytes32(0), initHash))))
         );
     }
 
-    constructor(ISafe _safe) {
+    constructor(ISafe safe_) {
         if (keccak256(type(EvmVersionDummy).creationCode) != _EVM_VERSION_DUMMY_INITHASH) {
             revert UnsupportedSafeDeployment();
         }
-        if (!_isSupportedProxyCodeHash(address(_safe).codehash) || !_isSupportedFactory(msg.sender)) {
+        if (!_isSupportedProxyCodeHash(address(safe_).codehash) || !_isSupportedFactory(msg.sender)) {
             revert UnsupportedSafeDeployment();
         }
-        address singleton = _safe.masterCopy();
+        address singleton = safe_.masterCopy();
         if ((singleton != _SINGLETON_L1 && singleton != _SINGLETON_L2) || singleton.code.length == 0) {
             revert UnexpectedSingleton(singleton);
         }
 
-        safe = _safe;
-        address handler = _deployFallbackHandler(_safe);
+        safe = safe_;
+        address handler = _deployFallbackHandler(safe_);
         fallbackHandler = handler;
 
-        if (_safe.isOwner(address(this))) {
+        if (safe_.isOwner(address(this))) {
             revert GuardOrHandlerIsOwner(address(this));
         }
-        if (_safe.isOwner(handler)) {
+        if (safe_.isOwner(handler)) {
             revert GuardOrHandlerIsOwner(handler);
         }
     }
@@ -113,30 +183,41 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
         }
     }
 
-    /// @notice Sets, rotates, or clears a signer's OMNI-BGS-127 root and epoch.
-    /// @dev Callable exclusively by the Safe itself so a compromised ECDSA key cannot rotate its own root.
-    ///      Clearing (`newRoot == bytes16(0)`) requires `newEpoch == 0` and retains the previous epoch
-    ///      high-water mark so re-enabling later cannot reuse a past epoch.
+    /// @notice Returns the stored 128-bit OMNI-BGS-127 root and 32-bit epoch for `signer`.
+    function signerKey(address signer) external view returns (bytes16 root, uint32 epoch) {
+        PackedSignerKey packed = _signerKeys[signer];
+        return (packed.root(), packed.epoch());
+    }
+
+    /// @notice Sets, rotates, or clears `signer`'s OMNI-BGS-127 root and epoch.
+    /// @dev Callable exclusively by the Safe itself so a compromised ECDSA key cannot rotate its
+    ///      own root. Activating or rotating requires `newEpoch == currentEpoch + 1` (preventing
+    ///      both stale-transaction overwrites and jumping near `type(uint32).max`). Clearing
+    ///      (`newRoot == 0`) requires `newEpoch == 0` and preserves `currentEpoch`.
     function setRoot(address signer, bytes16 newRoot, uint32 newEpoch) external onlySafe {
         if (signer == address(0)) {
             revert InvalidSigner(signer);
         }
-        PqKey memory current = pqKeys[signer];
+        uint32 currentEpoch = _signerKeys[signer].epoch();
         if (newRoot != bytes16(0)) {
             if (_isContract(signer)) {
                 revert ContractSignerNotAllowed(signer);
             }
-            if (newEpoch <= current.epoch) {
-                revert InvalidEpoch(signer, current.epoch, newEpoch);
+            uint256 expectedEpoch;
+            unchecked {
+                expectedEpoch = uint256(currentEpoch) + 1;
             }
-            pqKeys[signer] = PqKey({root: newRoot, epoch: newEpoch});
+            if (uint256(newEpoch) != expectedEpoch) {
+                revert InvalidEpoch(signer, currentEpoch, newEpoch);
+            }
+            _signerKeys[signer] = PackedSignerKeyLib.pack(newRoot, newEpoch);
             emit RootUpdated(signer, newRoot, newEpoch);
         } else {
             if (newEpoch != 0) {
-                revert InvalidEpoch(signer, current.epoch, newEpoch);
+                revert InvalidEpoch(signer, currentEpoch, newEpoch);
             }
-            pqKeys[signer].root = bytes16(0);
-            emit RootUpdated(signer, bytes16(0), current.epoch);
+            _signerKeys[signer] = PackedSignerKeyLib.pack(bytes16(0), currentEpoch);
+            emit RootUpdated(signer, bytes16(0), currentEpoch);
         }
     }
 
@@ -154,13 +235,13 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
         bytes calldata signatures,
         address // msgSender
     ) external view override onlySafe {
-        ISafe _safe = safe;
+        ISafe safe_ = safe;
         // Safe increments nonce prior to invoking checkTransaction.
-        uint256 nonce = _safe.nonce() - 1;
-        bytes32 txHash = SafeLib.getTransactionHash(
-            _safe, to, value, data, operation, safeTxGas, baseGas, gasPrice, gasToken, refundReceiver, nonce
+        uint256 nonce = safe_.nonce() - 1;
+        bytes32 transactionHash = SafeLib.getTransactionHash(
+            safe_, to, value, data, operation, safeTxGas, baseGas, gasPrice, gasToken, refundReceiver, nonce
         );
-        _verifySignatures(_safe, txHash, signatures);
+        _verifySignatures(safe_, transactionHash, signatures);
     }
 
     /// @inheritdoc IPQGuardVerifier
@@ -170,13 +251,13 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
 
     /// @inheritdoc ITransactionGuard
     function checkAfterExecution(bytes32, bool) external view override onlySafe {
-        ISafe _safe = safe;
-        // Skip post-execution Safe configuration checks when this Guard was uninstalled
-        // in the executing transaction so owners can uninstall and migrate atomically.
-        if (_safe.getGuard() != address(this)) {
+        ISafe safe_ = safe;
+        // Skip configuration checks when this Guard was uninstalled in the executing transaction
+        // so owners can remove the Guard and migrate the Safe atomically.
+        if (safe_.getGuard() != address(this)) {
             return;
         }
-        _checkSafeConfiguration(_safe);
+        _checkSafeConfiguration(safe_);
     }
 
     /// @inheritdoc IERC165
@@ -187,66 +268,66 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
         if (uint32(interfaceId) == 0xffffffff) {
             return false;
         }
-        ISafe _safe = safe;
-        return msg.sender == address(_safe) && uint32(interfaceId) == uint32(type(ITransactionGuard).interfaceId)
-            && _checkSafeConfigurationReturnBool(_safe);
+        ISafe safe_ = safe;
+        return msg.sender == address(safe_) && uint32(interfaceId) == uint32(type(ITransactionGuard).interfaceId)
+            && _checkSafeConfigurationReturnBool(safe_);
     }
 
     function _isAllowedFallback(address handler) internal view virtual returns (bool) {
         return handler == address(0) || handler == fallbackHandler;
     }
 
-    function _checkSafeConfiguration(ISafe _safe) internal view {
-        address singleton = _safe.masterCopy();
+    function _checkSafeConfiguration(ISafe safe_) internal view {
+        address singleton = safe_.masterCopy();
         if ((singleton != _SINGLETON_L1 && singleton != _SINGLETON_L2) || singleton.code.length == 0) {
             revert UnexpectedSingleton(singleton);
         }
-        address handler = _safe.getFallback();
+        address handler = safe_.getFallback();
         if (!_isAllowedFallback(handler)) {
             revert IncorrectFallbackHandler(handler);
         }
-        if (_safe.isOwner(address(this))) {
+        if (safe_.isOwner(address(this))) {
             revert GuardOrHandlerIsOwner(address(this));
         }
-        if (_safe.isOwner(fallbackHandler)) {
+        if (safe_.isOwner(fallbackHandler)) {
             revert GuardOrHandlerIsOwner(fallbackHandler);
         }
     }
 
-    /// @dev Mirrors `_checkSafeConfiguration` without reverting so `supportsInterface` satisfies ERC-165.
-    function _checkSafeConfigurationReturnBool(ISafe _safe) internal view returns (bool) {
-        address singleton = _safe.masterCopy();
+    /// @dev Mirrors `_checkSafeConfiguration` without reverting so `supportsInterface` obeys ERC-165.
+    function _checkSafeConfigurationReturnBool(ISafe safe_) internal view returns (bool) {
+        address singleton = safe_.masterCopy();
         if ((singleton != _SINGLETON_L1 && singleton != _SINGLETON_L2) || singleton.code.length == 0) {
             return false;
         }
-        if (!_isAllowedFallback(_safe.getFallback())) {
+        if (!_isAllowedFallback(safe_.getFallback())) {
             return false;
         }
-        if (_safe.isOwner(address(this)) || _safe.isOwner(fallbackHandler)) {
+        if (safe_.isOwner(address(this)) || safe_.isOwner(fallbackHandler)) {
             return false;
         }
         return true;
     }
 
     /// @dev Returns true iff `account` holds deployed non-0xef smart-contract bytecode.
-    ///      EIP-3541 forbids deploying contracts starting with 0xef, while EIP-7702 writes
-    ///      `0xef0100 || target` to delegated EOAs. Treating all 0xef-prefixed code as
-    ///      non-contract fails closed for delegated EOAs.
+    ///      EIP-3541 forbids deploying contracts starting with `0xef`, while EIP-7702 writes
+    ///      `0xef0100 || target` to delegated EOAs. Failing closed on every `0xef` prefix ensures
+    ///      delegated EOAs always remain subject to post-quantum verification.
     function _isContract(address account) internal view returns (bool) {
         bytes memory code = account.code;
         return code.length != 0 && code[0] != 0xef;
     }
 
     /// @dev Recovers the first `threshold` Safe signatories and verifies one tail-appended
-    ///      OMNI-BGS-127 signature per signatory with a nonzero root (skipping true contracts
-    ///      signing via `v == 0` or `v == 1` to handle counterfactual contracts deployed after `setRoot`).
-    function _verifySignatures(ISafe _safe, bytes32 digest, bytes calldata signatures) internal view {
+    ///      OMNI-BGS-127 signature per signatory with a nonzero root (skipping deployed non-0xef
+    ///      contracts signing via `v == 0` or `v == 1` to handle counterfactual contracts).
+    function _verifySignatures(ISafe safe_, bytes32 digest, bytes calldata signatures) internal view {
         uint256 chainId = block.chainid;
         if (chainId >= Bgs127Verifier.MAX_CHAIN_ID) {
             revert ChainIdTooLarge(chainId);
         }
 
-        uint256 threshold = _safe.getThreshold();
+        uint256 threshold = safe_.getThreshold();
         if (threshold == 0) {
             revert InvalidThreshold();
         }
@@ -256,93 +337,118 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
             revert InvalidSignatureLength(signatures.length, staticEnd);
         }
 
-        address[] memory pqSigners = new address[](threshold);
-        bytes16[] memory pqRoots = new bytes16[](threshold);
-        uint32[] memory pqEpochs = new uint32[](threshold);
-        uint256 pqCount;
-        uint256 safeSigsEnd = staticEnd;
-        address lastOwner;
+        address[] memory requiredSigners = new address[](threshold);
+        bytes16[] memory requiredRoots = new bytes16[](threshold);
+        uint32[] memory requiredEpochs = new uint32[](threshold);
+        uint256 requiredCount;
+        uint256 safeSignaturesEnd = staticEnd;
+        address previousOwner;
 
-        for (uint256 i; i < threshold;) {
-            uint256 pos = i * 65;
-            bytes32 r = bytes32(signatures[pos:pos + 32]);
-            bytes32 s = bytes32(signatures[pos + 32:pos + 64]);
-            uint8 v = uint8(signatures[pos + 64]);
+        for (uint256 index; index < threshold;) {
+            uint256 signatureOffset;
+            unchecked {
+                signatureOffset = index * 65;
+            }
+            bytes32 r = bytes32(signatures[signatureOffset:signatureOffset + 32]);
+            bytes32 s = bytes32(signatures[signatureOffset + 32:signatureOffset + 64]);
+            uint8 v = uint8(signatures[signatureOffset + 64]);
 
             address currentOwner;
             if (v == 0) {
                 currentOwner = address(uint160(uint256(r)));
                 uint256 dataOffset = uint256(s);
-                if (dataOffset < staticEnd || signatures.length - 32 < dataOffset) {
+                uint256 maxHeaderOffset;
+                unchecked {
+                    // `signatures.length >= staticEnd >= 65 >= 32` is already established.
+                    maxHeaderOffset = signatures.length - 32;
+                }
+                if (dataOffset < staticEnd || maxHeaderOffset < dataOffset) {
                     revert InvalidSignatureLength(signatures.length, dataOffset);
                 }
-                uint256 contractSigLen = uint256(bytes32(signatures[dataOffset:dataOffset + 32]));
-                uint256 remainingAfterHeader = signatures.length - dataOffset - 32;
-                if (contractSigLen > remainingAfterHeader) {
-                    revert InvalidSignatureLength(remainingAfterHeader, contractSigLen);
+                uint256 contractSignatureLength = uint256(bytes32(signatures[dataOffset:dataOffset + 32]));
+                uint256 remainingAfterHeader;
+                unchecked {
+                    remainingAfterHeader = maxHeaderOffset - dataOffset;
                 }
-                uint256 contractSigEnd = dataOffset + 32 + contractSigLen;
-                if (contractSigEnd > safeSigsEnd) {
-                    safeSigsEnd = contractSigEnd;
+                if (contractSignatureLength > remainingAfterHeader) {
+                    revert InvalidSignatureLength(remainingAfterHeader, contractSignatureLength);
+                }
+                uint256 contractSignatureEnd;
+                unchecked {
+                    contractSignatureEnd = dataOffset + 32 + contractSignatureLength;
+                }
+                if (contractSignatureEnd > safeSignaturesEnd) {
+                    safeSignaturesEnd = contractSignatureEnd;
                 }
             } else if (v == 1) {
                 currentOwner = address(uint160(uint256(r)));
             } else if (v > 30) {
+                uint8 adjustedV;
+                unchecked {
+                    adjustedV = v - 4;
+                }
                 currentOwner =
-                    ecrecover(keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", digest)), v - 4, r, s);
+                    ecrecover(keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", digest)), adjustedV, r, s);
             } else {
                 currentOwner = ecrecover(digest, v, r, s);
             }
 
-            if (currentOwner <= lastOwner) {
-                revert InvalidSignatureOrder(lastOwner, currentOwner);
+            if (currentOwner <= previousOwner) {
+                revert InvalidSignatureOrder(previousOwner, currentOwner);
             }
-            lastOwner = currentOwner;
+            previousOwner = currentOwner;
 
-            PqKey memory key = pqKeys[currentOwner];
-            if (key.root != bytes16(0) && !((v == 0 || v == 1) && _isContract(currentOwner))) {
-                pqSigners[pqCount] = currentOwner;
-                pqRoots[pqCount] = key.root;
-                pqEpochs[pqCount] = key.epoch;
+            PackedSignerKey packed = _signerKeys[currentOwner];
+            bytes16 signerRoot = packed.root();
+            if (signerRoot != bytes16(0) && !((v == 0 || v == 1) && _isContract(currentOwner))) {
+                requiredSigners[requiredCount] = currentOwner;
+                requiredRoots[requiredCount] = signerRoot;
+                requiredEpochs[requiredCount] = packed.epoch();
                 unchecked {
-                    ++pqCount;
+                    ++requiredCount;
                 }
             }
 
             unchecked {
-                ++i;
+                ++index;
             }
         }
 
-        if (pqCount == 0) {
+        if (requiredCount == 0) {
             return;
         }
 
-        uint256 pqTotalLen = pqCount * Bgs127Verifier.SIG_LEN;
-        uint256 minLen = safeSigsEnd + pqTotalLen;
-        if (signatures.length < minLen) {
-            revert InvalidSignatureLength(signatures.length, minLen);
+        uint256 postQuantumLength = requiredCount * Bgs127Verifier.SIGNATURE_LENGTH;
+        uint256 minimumLength = safeSignaturesEnd + postQuantumLength;
+        if (signatures.length < minimumLength) {
+            revert InvalidSignatureLength(signatures.length, minimumLength);
         }
 
-        uint256 pqCursor = signatures.length - pqTotalLen;
-        for (uint256 k; k < pqCount;) {
-            address signer = pqSigners[k];
-            bytes16 root = pqRoots[k];
-            uint32 epoch = pqEpochs[k];
-            bytes11 pubSeed = Bgs127Verifier.derivePubSeed(chainId, address(_safe), address(this), signer, epoch);
-            bytes11 chainSeed = Bgs127Verifier.deriveChainSeed(pubSeed, chainId);
-            bytes calldata pqSig = signatures[pqCursor:pqCursor + Bgs127Verifier.SIG_LEN];
-            if (!Bgs127Verifier.verify(pubSeed, chainSeed, root, epoch, digest, pqSig)) {
+        uint256 postQuantumCursor;
+        unchecked {
+            postQuantumCursor = signatures.length - postQuantumLength;
+        }
+        for (uint256 index; index < requiredCount;) {
+            address signer = requiredSigners[index];
+            bytes16 signerRoot = requiredRoots[index];
+            uint32 signerEpoch = requiredEpochs[index];
+            bytes11 publicSeed =
+                Bgs127Verifier.derivePublicSeed(chainId, address(safe_), address(this), signer, signerEpoch);
+            bytes11 chainSeed = Bgs127Verifier.deriveChainSeed(publicSeed, chainId);
+            bytes calldata postQuantumSignature =
+                signatures[postQuantumCursor:postQuantumCursor + Bgs127Verifier.SIGNATURE_LENGTH];
+            if (!Bgs127Verifier.verify(publicSeed, chainSeed, signerRoot, signerEpoch, digest, postQuantumSignature)) {
                 revert InvalidPqSignature(signer, digest);
             }
             unchecked {
-                pqCursor += Bgs127Verifier.SIG_LEN;
-                ++k;
+                postQuantumCursor += Bgs127Verifier.SIGNATURE_LENGTH;
+                ++index;
             }
         }
     }
 }
 
+/// @title PQGuardOnePointThree
 /// @notice Post-quantum transaction guard for Safe v1.3.0 (supports both GnosisSafe and GnosisSafeL2).
 contract PQGuardOnePointThree is PQGuardBase {
     function _singletonL1Inithash() internal pure override returns (bytes32) {
@@ -357,13 +463,14 @@ contract PQGuardOnePointThree is PQGuardBase {
         return safeCodeHash == _SAFE_PROXY_1_1_CODEHASH || safeCodeHash == _SAFE_PROXY_1_3_CODEHASH;
     }
 
-    function _deployFallbackHandler(ISafe _safe) internal override returns (address) {
-        return address(new PQFallbackHandlerLegacy(_safe, this));
+    function _deployFallbackHandler(ISafe safe_) internal override returns (address) {
+        return address(new PQFallbackHandlerLegacy(safe_, this));
     }
 
-    constructor(ISafe _safe) PQGuardBase(_safe) {}
+    constructor(ISafe safe_) PQGuardBase(safe_) {}
 }
 
+/// @title PQGuardOnePointFourPointOne
 /// @notice Post-quantum transaction guard for Safe v1.4.1 (supports both Safe and SafeL2).
 contract PQGuardOnePointFourPointOne is PQGuardBase {
     function _singletonL1Inithash() internal pure override returns (bytes32) {
@@ -379,13 +486,14 @@ contract PQGuardOnePointFourPointOne is PQGuardBase {
             || safeCodeHash == _SAFE_PROXY_1_4_CODEHASH;
     }
 
-    function _deployFallbackHandler(ISafe _safe) internal override returns (address) {
-        return address(new PQFallbackHandlerLegacy(_safe, this));
+    function _deployFallbackHandler(ISafe safe_) internal override returns (address) {
+        return address(new PQFallbackHandlerLegacy(safe_, this));
     }
 
-    constructor(ISafe _safe) PQGuardBase(_safe) {}
+    constructor(ISafe safe_) PQGuardBase(safe_) {}
 }
 
+/// @title PQGuardOnePointFive
 /// @notice Post-quantum transaction guard for Safe v1.5.0 (supports both Safe and SafeL2).
 /// @dev Implements only `ITransactionGuard`, not `IModuleGuard`, because Safe module transactions
 ///      carry no owner signatures. Permits `address(0)`, the paired `PQFallbackHandlerOnePointFive`,
@@ -407,8 +515,8 @@ contract PQGuardOnePointFive is PQGuardBase {
             || safeCodeHash == _SAFE_PROXY_1_4_CODEHASH || safeCodeHash == _SAFE_PROXY_1_5_CODEHASH;
     }
 
-    function _deployFallbackHandler(ISafe _safe) internal override returns (address) {
-        return address(new PQFallbackHandlerOnePointFive(_safe, this));
+    function _deployFallbackHandler(ISafe safe_) internal override returns (address) {
+        return address(new PQFallbackHandlerOnePointFive(safe_, this));
     }
 
     function _isAllowedFallback(address handler) internal view override returns (bool) {
@@ -416,5 +524,5 @@ contract PQGuardOnePointFive is PQGuardBase {
             || (handler == _TOKEN_CALLBACK_HANDLER && _TOKEN_CALLBACK_HANDLER.code.length != 0);
     }
 
-    constructor(ISafe _safe) PQGuardBase(_safe) {}
+    constructor(ISafe safe_) PQGuardBase(safe_) {}
 }

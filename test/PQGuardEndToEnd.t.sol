@@ -128,7 +128,7 @@ contract PQGuardEndToEndTest is SafeTestBase {
             );
             assertTrue(_execSafeTx(safe15, address(guard15), 0, rotateData, Enum.Operation.Call, sigs2));
 
-            (bytes16 newRoot, uint32 newEpoch) = guard15.pqKeys(wallets[0].addr);
+            (bytes16 newRoot, uint32 newEpoch) = guard15.signerKey(wallets[0].addr);
             assertEq(newRoot, w0RootE2);
             assertEq(newEpoch, 2);
         }
