@@ -1,3 +1,2 @@
 @forge-std/=lib/forge-std/src
 @safe/=lib/safe-smart-account/contracts
-@solady/=lib/solady/src
