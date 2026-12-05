@@ -8,6 +8,10 @@ import {ISafeLegacy, SafeLib} from "./SafeLib.sol";
 
 /// @notice Read-only verification entry point exposed by PQGuard to its paired fallback handler.
 interface IPQGuardVerifier {
+    error GuardDisabled();
+
+    /// @notice True if this guard has permanently stopped enforcing signatures.
+    function disabled() external view returns (bool);
     function verifySignatures(bytes32 digest, bytes calldata signatures) external view;
 }
 
@@ -31,9 +35,8 @@ interface IPQGuardVerifier {
 ///                 ├─ sig.length == 0 ─► require safe.signedMessages(messageHash) ≠ 0
 ///                 └─ sig.length ≠ 0  ─► safe.checkSignatures(...) + guard.verifySignatures(...)
 ///
-/// Empty signatures support Safe's on-chain `SignMessageLib.signMessage` workflow. Because
-/// `safe.signedMessages` is written only through `execTransaction` (which passes `PQGuard`), empty
-/// signatures remain post-quantum protected while keeping standard Safe UI signing intact.
+/// Empty signatures use the Safe's existing on-chain message approvals. A permanently disabled
+/// guard cannot vouch for a message, even if the Safe still has its paired handler installed.
 abstract contract PQFallbackHandlerBase is TokenCallbackHandler, ISignatureValidator {
     using SafeLib for ISafe;
 
@@ -94,6 +97,7 @@ abstract contract PQFallbackHandlerBase is TokenCallbackHandler, ISignatureValid
         view
     {
         if (signature.length == 0) {
+            if (guard.disabled()) revert IPQGuardVerifier.GuardDisabled();
             if (safe.signedMessages(messageHash) == 0) {
                 revert HashNotApproved(messageHash);
             }

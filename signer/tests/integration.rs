@@ -305,21 +305,34 @@ fn full_bucket_cache_sign_verify_sync_and_cli_lifecycle() {
     // CLI sign via --seed-file with --append-to
     let seed_file = unique_tmp_path("seed.hex");
     fs::write(&seed_file, format!("{seed_hex}\n")).unwrap();
+    let file_context = [
+        "--chain-id",
+        "31337",
+        "--safe",
+        &safe_hex,
+        "--guard",
+        &guard_hex,
+        "--signer",
+        &signer_hex,
+        "--epoch",
+        "1",
+        "--seed-file",
+        seed_file.to_str().unwrap(),
+    ];
+    let collision = Command::new(bin)
+        .arg("build-cache")
+        .args(file_context)
+        .arg("--cache")
+        .arg(&seed_file)
+        .output()
+        .unwrap();
+    assert!(!collision.status.success());
+    assert_eq!(fs::read_to_string(&seed_file).unwrap().trim(), seed_hex);
+
     let out_sign_append = Command::new(bin)
+        .arg("sign")
+        .args(file_context)
         .args([
-            "sign",
-            "--chain-id",
-            "31337",
-            "--safe",
-            &safe_hex,
-            "--guard",
-            &guard_hex,
-            "--signer",
-            &signer_hex,
-            "--epoch",
-            "1",
-            "--seed-file",
-            seed_file.to_str().unwrap(),
             "--cache",
             cache_path.to_str().unwrap(),
             "--expect-root",

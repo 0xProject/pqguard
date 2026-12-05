@@ -9,6 +9,7 @@ import {ISafe} from "@safe/interfaces/ISafe.sol";
 import {ISignatureValidator} from "@safe/interfaces/ISignatureValidator.sol";
 import {Enum} from "@safe/libraries/Enum.sol";
 import {PQGuardBase, PQGuardOnePointFive, PQGuardOnePointFourPointOne, PQGuardOnePointThree} from "../src/PQGuard.sol";
+import {IPQGuardVerifier} from "../src/PQFallbackHandler.sol";
 import {SafeLib} from "../src/SafeLib.sol";
 import {
     AlwaysValidErc1271,
@@ -44,11 +45,18 @@ contract PQGuardTest is SafeTestBase {
     function test_deployAndSanityChecks_v13_v14_v15() public {
         // v1.3.0 L1 & L2 via Safe Singleton Factory, plus v1.3.0 canonical via Nick's factory
         ISafe safe13L1 = _deploySafeProxy("v130_proxy", v130SafeL1, ownerAddrs, 2, address(0), bytes32(uint256(1)));
-        PQGuardOnePointThree guard13L1 = _deployGuardV13(safe13L1, bytes32(uint256(1)));
+        (bytes memory init,) = _v13Deployment(safe13L1, SAFE_SINGLETON_FACTORY, bytes32(0));
+        PQGuardOnePointThree early = PQGuardOnePointThree(_deployViaFactory(SAFE_SINGLETON_FACTORY, bytes32(0), init));
+        assertTrue(early.disabled());
+        PQGuardOnePointThree guard13L1 =
+            _installGuardV13(safe13L1, SAFE_SINGLETON_FACTORY, bytes32(uint256(1)), wallets);
         assertEq(address(guard13L1.safe()), address(safe13L1));
+        _execTwoOwnerCall(safe13L1, wallets, address(safe13L1), abi.encodeCall(safe13L1.setGuard, (address(0))));
+        assertTrue(guard13L1.disabled());
 
         ISafe safe13L2 = _deploySafeProxy("v130_proxy", v130SafeL2, ownerAddrs, 2, address(0), bytes32(uint256(2)));
-        PQGuardOnePointThree guard13L2 = _deployGuardV13(safe13L2, bytes32(uint256(2)));
+        PQGuardOnePointThree guard13L2 =
+            _installGuardV13(safe13L2, SAFE_SINGLETON_FACTORY, bytes32(uint256(2)), wallets);
         assertEq(address(guard13L2.safe()), address(safe13L2));
 
         // Canonical v1.3.0 L2 deployed through Nick's factory
@@ -57,9 +65,7 @@ contract PQGuardTest is SafeTestBase {
         bytes memory proxyInit = bytes.concat(_artifact("v130_proxy"), abi.encode(canonicalV130L2));
         ISafe safe13Canon = ISafe(payable(_deployViaFactory(NICKS_FACTORY, bytes32(uint256(3)), proxyInit)));
         safe13Canon.setup(ownerAddrs, 2, address(0), "", address(0), address(0), 0, payable(address(0)));
-        bytes memory guardInit = bytes.concat(type(PQGuardOnePointThree).creationCode, abi.encode(safe13Canon));
-        PQGuardOnePointThree guard13Canon =
-            PQGuardOnePointThree(_deployViaFactory(NICKS_FACTORY, bytes32(uint256(3)), guardInit));
+        PQGuardOnePointThree guard13Canon = _installGuardV13(safe13Canon, NICKS_FACTORY, bytes32(uint256(3)), wallets);
         assertEq(address(guard13Canon.safe()), address(safe13Canon));
 
         // v1.4.1 L1 & L2
@@ -91,6 +97,21 @@ contract PQGuardTest is SafeTestBase {
         vm.prank(address(safe15L2));
         assertFalse(guard15L2.supportsInterface(type(IModuleGuard).interfaceId));
         assertFalse(guard15L2.supportsInterface(type(ITransactionGuard).interfaceId));
+    }
+
+    function test_v13_incompatibleHandlerLeavesOwnersAbleToRecover() public {
+        ISafe wallet = _deploySafeProxy("v130_proxy", v130SafeL1, ownerAddrs, 2, v130CompatFallback, bytes32(0));
+        (bytes memory init, address predicted) = _v13Deployment(wallet, SAFE_SINGLETON_FACTORY, bytes32(0));
+        _execTwoOwnerCall(wallet, wallets, address(wallet), abi.encodeCall(wallet.setGuard, (predicted)));
+
+        PQGuardOnePointThree guard = PQGuardOnePointThree(_deployViaFactory(SAFE_SINGLETON_FACTORY, bytes32(0), init));
+        assertTrue(guard.disabled());
+        vm.prank(address(wallet));
+        vm.expectRevert(IPQGuardVerifier.GuardDisabled.selector);
+        guard.setRoot(wallets[0].addr, bytes16(uint128(1)), 1);
+
+        _execTwoOwnerCall(wallet, wallets, address(wallet), abi.encodeCall(wallet.setGuard, (address(0))));
+        assertEq(SafeLib.getGuard(wallet), address(0));
     }
 
     function test_rejectsWrongFactoryAndWrongVersionAndCompatFallback() public {
@@ -364,8 +385,7 @@ contract PQGuardTest is SafeTestBase {
 
         // Both modern and legacy ERC-1271 work on Safe v1.3.0
         ISafe safe13 = _deploySafeProxy("v130_proxy", v130SafeL2, ownerAddrs, 2, address(0), bytes32(uint256(62)));
-        PQGuardOnePointThree guard13 = _deployGuardV13(safe13, bytes32(uint256(62)));
-        _installGuardAndHandler(safe13, guard13);
+        _installGuardV13(safe13, SAFE_SINGLETON_FACTORY, bytes32(uint256(62)), wallets);
 
         bytes32 msg13Hash = SafeLib.getMessageHash(safe13, abi.encode(appDigest));
         bytes memory sigs13 = bytes.concat(_signEcdsa(wallets[0], msg13Hash), _signEcdsa(wallets[1], msg13Hash));
@@ -400,10 +420,9 @@ contract PQGuardTest is SafeTestBase {
         vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureLength.selector, 0, type(uint256).max));
         guard.verifySignatures(digest, badLen);
 
-        // chainId >= 2^53 is rejected
         vm.chainId(1 << 53);
-        bytes memory dummySigs = bytes.concat(_signEcdsa(wallets[0], digest), _signEcdsa(wallets[1], digest));
+        vm.prank(SAFE_SINGLETON_FACTORY);
         vm.expectRevert(abi.encodeWithSelector(PQGuardBase.ChainIdTooLarge.selector, uint256(1 << 53)));
-        guard.verifySignatures(digest, dummySigs);
+        new PQGuardOnePointFive(safe15);
     }
 }

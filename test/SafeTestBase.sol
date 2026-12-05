@@ -140,9 +140,26 @@ abstract contract SafeTestBase is Test {
         safe.setup(owners, threshold, address(0), "", fallbackHandler, address(0), 0, payable(address(0)));
     }
 
-    function _deployGuardV13(ISafe safe, bytes32 salt) internal returns (PQGuardOnePointThree) {
-        bytes memory init = bytes.concat(type(PQGuardOnePointThree).creationCode, abi.encode(safe));
-        return PQGuardOnePointThree(_deployViaFactory(SAFE_SINGLETON_FACTORY, salt, init));
+    function _v13Deployment(ISafe safe, address factory, bytes32 salt)
+        internal
+        pure
+        returns (bytes memory init, address guard)
+    {
+        init = bytes.concat(type(PQGuardOnePointThree).creationCode, abi.encode(safe));
+        guard = vm.computeCreate2Address(salt, keccak256(init), factory);
+    }
+
+    function _installGuardV13(ISafe safe, address factory, bytes32 salt, Vm.Wallet[] memory owners)
+        internal
+        returns (PQGuardOnePointThree guard)
+    {
+        (bytes memory init, address predicted) = _v13Deployment(safe, factory, salt);
+        address handler = vm.computeCreateAddress(predicted, 1);
+        _execTwoOwnerCall(safe, owners, address(safe), abi.encodeCall(safe.setFallbackHandler, (handler)));
+        _execTwoOwnerCall(safe, owners, address(safe), abi.encodeCall(safe.setGuard, (predicted)));
+
+        guard = PQGuardOnePointThree(_deployViaFactory(factory, salt, init));
+        assertFalse(guard.disabled());
     }
 
     function _deployGuardV14(ISafe safe, bytes32 salt) internal returns (PQGuardOnePointFourPointOne) {
@@ -207,6 +224,12 @@ abstract contract SafeTestBase is Test {
         bytes memory signatures
     ) internal returns (bool) {
         return safe.execTransaction(to, value, data, operation, 0, 0, 0, address(0), payable(address(0)), signatures);
+    }
+
+    function _execTwoOwnerCall(ISafe safe, Vm.Wallet[] memory owners, address to, bytes memory data) internal {
+        bytes32 digest = _txHash(safe, to, 0, data, Enum.Operation.Call);
+        bytes memory signatures = bytes.concat(_signEcdsa(owners[0], digest), _signEcdsa(owners[1], digest));
+        assertTrue(_execSafeTx(safe, to, 0, data, Enum.Operation.Call, signatures));
     }
 
     function _txHash(ISafe safe, address to, uint256 value, bytes memory data, Enum.Operation operation)

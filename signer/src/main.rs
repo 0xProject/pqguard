@@ -1,10 +1,11 @@
 use std::fs;
 use std::io::{self, BufRead};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use alloy_primitives::{Address, B256};
 use clap::{Args, Parser, Subcommand};
+use same_file::Handle;
 use zeroize::Zeroizing;
 
 use pqguard_signer::{
@@ -45,7 +46,7 @@ enum Command {
         /// Expected 16-byte root (hex, optional 0x prefix).
         #[arg(long)]
         expect_root: String,
-        /// Optional expected chain ID to cross-check against cache metadata.
+        /// Optional guard deployment chain ID to cross-check against cache metadata.
         #[arg(long)]
         chain_id: Option<u64>,
         /// Optional expected Safe address to cross-check against cache metadata.
@@ -100,7 +101,7 @@ enum Command {
 
 #[derive(Args)]
 struct ContextArgs {
-    /// EVM chain ID (< 2^53).
+    /// Guard deployment chain ID from keyChainId() (< 2^53), used for PQ keys.
     #[arg(long)]
     chain_id: u64,
     /// Safe contract address (20-byte hex).
@@ -184,7 +185,24 @@ impl ContextArgs {
 }
 
 impl SeedArgs {
-    fn read_master_seed(&self) -> Result<MasterSeed, SignerError> {
+    fn read_master_seed(&self, cache: Option<&Path>) -> Result<MasterSeed, SignerError> {
+        if let Some(cache) = cache.filter(|_| self.seed_file.is_some() || self.seed_stdin) {
+            // A path such as new/../seed can start referring to the seed when its parent is created.
+            if let Some(parent) = cache.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if cache.try_exists()? {
+                let input = match &self.seed_file {
+                    Some(path) => Handle::from_path(path)?,
+                    None => Handle::stdin()?,
+                };
+                if input == Handle::from_path(cache)? {
+                    return Err(SignerError::InvalidCache(
+                        "--cache and the master seed input refer to the same file".into(),
+                    ));
+                }
+            }
+        }
         let raw = if let Some(path) = &self.seed_file {
             Zeroizing::new(fs::read_to_string(path)?)
         } else if self.seed_stdin {
@@ -214,7 +232,7 @@ fn run() -> Result<(), SignerError> {
     match cli.command {
         Command::BuildCache { ctx, seed, cache } => {
             let context = ctx.to_context()?;
-            let master = seed.read_master_seed()?;
+            let master = seed.read_master_seed(Some(&cache))?;
             let (pub_seed, chain_seed) = context.derived_seeds()?;
             let built = BucketCache::build_from_master(&master, context)?;
             let root = built.compute_root()?;
@@ -299,7 +317,7 @@ fn run() -> Result<(), SignerError> {
             append_to,
         } => {
             let context = ctx.to_context()?;
-            let master = seed.read_master_seed()?;
+            let master = seed.read_master_seed(cache.as_deref())?;
             let digest = parse_b256("digest", &digest)?;
 
             let signer = match expect_root {

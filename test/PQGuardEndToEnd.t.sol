@@ -15,6 +15,7 @@ interface ILegacyErc1271E2E {
 
 /// @notice End-to-end cross-verification of real Rust-generated BGS-CC-127 signatures
 ///         against PQGuard and real Safe v1.3.0, v1.4.1, and v1.5.0 contracts.
+/// @dev The public test master seeds are 32 repetitions of 0x11 for wallets[0] and 0x22 for wallets[1].
 contract PQGuardEndToEndTest is SafeTestBase {
     string internal vectorsJson;
     Vm.Wallet[] internal wallets;
@@ -116,6 +117,8 @@ contract PQGuardEndToEndTest is SafeTestBase {
         //          Also exercises v == 1 pre-approved hash for wallets[1].
         {
             bytes memory rotateData = abi.encodeCall(PQGuardBase.setRoot, (wallets[0].addr, w0RootE2, 2));
+            // The owners keep their enrolled keys when the network changes its transaction domain.
+            vm.chainId(type(uint64).max);
             bytes32 h2 = _txHash(safe15, address(guard15), 0, rotateData, Enum.Operation.Call);
             vm.prank(wallets[1].addr);
             safe15.approveHash(h2);
@@ -173,31 +176,33 @@ contract PQGuardEndToEndTest is SafeTestBase {
     }
 
     function test_safeV13_endToEnd_txAndModernAndLegacyErc1271() public {
-        ISafe safe13 = _deploySafeProxy("v130_proxy", v130SafeL2, ownerAddrs, 2, address(0), SALT_V13);
-        PQGuardOnePointThree guard13 = _deployGuardV13(safe13, SALT_V13);
+        ISafe safe13 = _deploySafeProxy("v130_proxy", v130SafeL2, ownerAddrs, 2, v130CompatFallback, SALT_V13);
+        PQGuardOnePointThree guard13 = _installGuardV13(safe13, SAFE_SINGLETON_FACTORY, SALT_V13, wallets);
         assertEq(address(safe13), vm.parseJsonAddress(vectorsJson, ".safe13"));
         assertEq(address(guard13), vm.parseJsonAddress(vectorsJson, ".guard13"));
 
-        _installGuardAndHandler(safe13, guard13);
-        vm.prank(address(safe13));
-        guard13.setRoot(wallets[0].addr, _vecRoot("v13_w0_e1_root"), 1);
+        _execTwoOwnerCall(
+            safe13,
+            wallets,
+            address(guard13),
+            abi.encodeCall(guard13.setRoot, (wallets[0].addr, _vecRoot("v13_w0_e1_root"), 1))
+        );
 
         // Safe v1.3.0 execTransaction: wallets[0] with PQ root + wallets[1] with zero root
         bytes memory bumpData = abi.encodeCall(CallTarget.bump, ());
-        bytes32 h0 = _txHash(safe13, address(target), 0, bumpData, Enum.Operation.Call);
-        bytes memory sigs0 =
-            bytes.concat(_signEcdsa(wallets[0], h0), _signEcdsa(wallets[1], h0), _vecBytes("v13_tx0_sig_w0"));
-        assertTrue(_execSafeTx(safe13, address(target), 0, bumpData, Enum.Operation.Call, sigs0));
+        bytes32 txHash = _txHash(safe13, address(target), 0, bumpData, Enum.Operation.Call);
+        bytes memory signatures =
+            bytes.concat(_signEcdsa(wallets[0], txHash), _signEcdsa(wallets[1], txHash), _vecBytes("v13_tx3_sig_w0"));
+        assertTrue(_execSafeTx(safe13, address(target), 0, bumpData, Enum.Operation.Call, signatures));
         assertEq(target.count(), 1);
 
         // Safe v1.3.0 modern ERC-1271 with real PQ signature
         bytes32 appDigest = vm.parseJsonBytes32(vectorsJson, ".appDigest");
         bytes32 modernHash = SafeLib.getMessageHash(safe13, abi.encode(appDigest));
-        bytes memory modernSigs = bytes.concat(
-            _signEcdsa(wallets[0], modernHash),
-            _signEcdsa(wallets[1], modernHash),
-            _vecBytes("v13_erc1271_modern_sig_w0")
-        );
+        bytes memory classical = bytes.concat(_signEcdsa(wallets[0], modernHash), _signEcdsa(wallets[1], modernHash));
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureLength.selector, 130, 1462));
+        ISignatureValidator(address(safe13)).isValidSignature(appDigest, classical);
+        bytes memory modernSigs = bytes.concat(classical, _vecBytes("v13_erc1271_modern_sig_w0"));
         assertEq(ISignatureValidator(address(safe13)).isValidSignature(appDigest, modernSigs), bytes4(0x1626ba7e));
 
         // Safe v1.3.0 legacy ERC-1271 (bytes, bytes) with real PQ signature

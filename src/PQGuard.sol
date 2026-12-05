@@ -61,8 +61,8 @@ library PackedSignerKeyLib {
 ///      `currentEpoch + 1`.
 ///   3. ERC-1271 message validation (`PQFallbackHandler` → `verifySignatures`):
 ///      Safe's default `CompatibilityFallbackHandler` calls `safe.checkSignatures` without invoking
-///      the Guard, which would allow ECDSA-only `ERC-1271` forgery. The version-specific Guards
-///      reject `CompatibilityFallbackHandler` and accept the paired `PQFallbackHandler` instead.
+///      the Guard. Safe v1.3.0 requires an installation check in the Guard constructor.
+///      Later Safe versions check the handler during `setGuard`.
 ///
 /// Tail-Appended Signature Wire Layout
 /// -----------------------------------
@@ -108,6 +108,8 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
 
     ISafe public immutable safe;
     address public immutable fallbackHandler;
+    /// @notice Chain ID for deriving PQ keys throughout this guard's lifetime.
+    uint256 public immutable keyChainId;
 
     address internal immutable _SINGLETON_L1 = _predictCreate2(_singletonL1Inithash());
     address internal immutable _SINGLETON_L2 = _predictCreate2(_singletonL2Inithash());
@@ -149,28 +151,42 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
     }
 
     constructor(ISafe safe_) {
-        if (keccak256(type(EvmVersionDummy).creationCode) != _EVM_VERSION_DUMMY_INITHASH) {
-            revert UnsupportedSafeDeployment();
-        }
-        if (!_isSupportedProxyCodeHash(address(safe_).codehash) || !_isSupportedFactory(msg.sender)) {
-            revert UnsupportedSafeDeployment();
-        }
-        address singleton = safe_.masterCopy();
-        if ((singleton != _SINGLETON_L1 && singleton != _SINGLETON_L2) || singleton.code.length == 0) {
-            revert UnexpectedSingleton(singleton);
-        }
-
         safe = safe_;
-        address handler = _deployFallbackHandler(safe_);
-        fallbackHandler = handler;
+        keyChainId = block.chainid;
+        fallbackHandler = _deployFallbackHandler(safe_);
+        _checkDeployment(safe_);
+    }
+
+    function _isSupportedDeployment(ISafe safe_) internal view returns (bool) {
+        return keccak256(type(EvmVersionDummy).creationCode) == _EVM_VERSION_DUMMY_INITHASH
+            && _isSupportedFactory(msg.sender) && _isSupportedProxyCodeHash(address(safe_).codehash);
+    }
+
+    function _isSupportedSingleton(address singleton) private view returns (bool) {
+        return (singleton == _SINGLETON_L1 || singleton == _SINGLETON_L2) && singleton.code.length != 0;
+    }
+
+    function _checkDeployment(ISafe safe_) internal virtual {
+        if (keyChainId >= BgsCc127Verifier.MAX_CHAIN_ID) revert ChainIdTooLarge(keyChainId);
+        if (!_isSupportedDeployment(safe_)) revert UnsupportedSafeDeployment();
+        address singleton = safe_.masterCopy();
+        if (!_isSupportedSingleton(singleton)) revert UnexpectedSingleton(singleton);
 
         if (safe_.isOwner(address(this))) {
             revert GuardOrHandlerIsOwner(address(this));
         }
-        if (safe_.isOwner(handler)) {
-            revert GuardOrHandlerIsOwner(handler);
+        if (safe_.isOwner(fallbackHandler)) {
+            revert GuardOrHandlerIsOwner(fallbackHandler);
         }
     }
+
+    /// @inheritdoc IPQGuardVerifier
+    function disabled() public view virtual override returns (bool) {
+        return false;
+    }
+
+    /// @dev Safe v1.3.0 can reinstall a guard without rechecking the wallet configuration.
+    function _onRemoval() internal virtual {}
 
     modifier onlySafe() {
         _requireSafe();
@@ -195,6 +211,7 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
     ///      (preventing both stale-transaction overwrites and jumping near `type(uint32).max`).
     ///      Clearing (`newRoot == 0`) requires `expectedEpoch == 0` and preserves `currentEpoch`.
     function setRoot(address signer, bytes16 newRoot, uint32 expectedEpoch) external onlySafe {
+        if (disabled()) revert GuardDisabled();
         if (signer == address(0)) {
             revert InvalidSigner(signer);
         }
@@ -235,6 +252,7 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
         bytes calldata signatures,
         address // msgSender
     ) external view override onlySafe {
+        if (disabled()) return;
         ISafe safe_ = safe;
         // Safe increments nonce prior to invoking checkTransaction.
         uint256 nonce = safe_.nonce() - 1;
@@ -246,15 +264,18 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
 
     /// @inheritdoc IPQGuardVerifier
     function verifySignatures(bytes32 digest, bytes calldata signatures) external view override {
+        if (disabled()) revert GuardDisabled();
         _verifySignatures(safe, digest, signatures);
     }
 
     /// @inheritdoc ITransactionGuard
-    function checkAfterExecution(bytes32, bool) external view override onlySafe {
+    function checkAfterExecution(bytes32, bool) external override onlySafe {
+        if (disabled()) return;
         ISafe safe_ = safe;
         // Skip configuration checks when this Guard was uninstalled in the executing transaction
         // so owners can remove the Guard and migrate the Safe atomically.
         if (safe_.getGuard() != address(this)) {
+            _onRemoval();
             return;
         }
         _checkSafeConfiguration(safe_);
@@ -270,7 +291,7 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
         }
         ISafe safe_ = safe;
         return msg.sender == address(safe_) && uint32(interfaceId) == uint32(type(ITransactionGuard).interfaceId)
-            && _checkSafeConfigurationReturnBool(safe_);
+            && !disabled() && _checkSafeConfigurationReturnBool(safe_);
     }
 
     function _isAllowedFallback(address handler) internal view virtual returns (bool) {
@@ -279,7 +300,7 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
 
     function _checkSafeConfiguration(ISafe safe_) internal view {
         address singleton = safe_.masterCopy();
-        if ((singleton != _SINGLETON_L1 && singleton != _SINGLETON_L2) || singleton.code.length == 0) {
+        if (!_isSupportedSingleton(singleton)) {
             revert UnexpectedSingleton(singleton);
         }
         address handler = safe_.getFallback();
@@ -297,7 +318,7 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
     /// @dev Mirrors `_checkSafeConfiguration` without reverting so `supportsInterface` obeys ERC-165.
     function _checkSafeConfigurationReturnBool(ISafe safe_) internal view returns (bool) {
         address singleton = safe_.masterCopy();
-        if ((singleton != _SINGLETON_L1 && singleton != _SINGLETON_L2) || singleton.code.length == 0) {
+        if (!_isSupportedSingleton(singleton)) {
             return false;
         }
         if (!_isAllowedFallback(safe_.getFallback())) {
@@ -322,11 +343,7 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
     ///      BGS-CC-127 signature per signatory with a nonzero root (skipping deployed non-0xef
     ///      contracts signing via `v == 0` or `v == 1` to handle counterfactual contracts).
     function _verifySignatures(ISafe safe_, bytes32 digest, bytes calldata signatures) internal view {
-        uint256 chainId = block.chainid;
-        if (chainId >= BgsCc127Verifier.MAX_CHAIN_ID) {
-            revert ChainIdTooLarge(chainId);
-        }
-
+        uint256 chainId = keyChainId;
         uint256 threshold = safe_.getThreshold();
         if (threshold == 0) {
             revert InvalidThreshold();
@@ -452,6 +469,30 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
 /// @title PQGuardOnePointThree
 /// @notice Post-quantum transaction guard for Safe v1.3.0 (supports both GnosisSafe and GnosisSafeL2).
 contract PQGuardOnePointThree is PQGuardBase {
+    event Uninstalled();
+
+    bool private _disabled;
+
+    /// @inheritdoc IPQGuardVerifier
+    function disabled() public view override returns (bool) {
+        return _disabled;
+    }
+
+    function _checkDeployment(ISafe safe_) internal override {
+        // The Safe can already point here. It needs callable hooks to replace a misconfigured guard.
+        if (
+            keyChainId >= BgsCc127Verifier.MAX_CHAIN_ID || !_isSupportedDeployment(safe_)
+                || !_checkSafeConfigurationReturnBool(safe_) || SafeLib.getGuard(safe_) != address(this)
+        ) {
+            _onRemoval();
+        }
+    }
+
+    function _onRemoval() internal override {
+        _disabled = true;
+        emit Uninstalled();
+    }
+
     function _singletonL1Inithash() internal pure override returns (bytes32) {
         return 0x30632ce72e4de7408243bfe08d3359ce0f494543f08c113cc4d4232282bf6c6c;
     }

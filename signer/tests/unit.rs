@@ -360,14 +360,14 @@ fn safe_v15_hashes_and_signature_appending() {
     );
     assert_eq!(SAFE_MSG_TYPEHASH, keccak256(b"SafeMessage(bytes message)"));
 
-    let chain_id = 1u64;
+    let chain_id = U256::from(1u8) << 80usize;
     let safe = address!("1000000000000000000000000000000000000001");
     let to = address!("2000000000000000000000000000000000000002");
 
     let domain = safe_domain_separator(chain_id, safe);
     let mut dom_pre = [0u8; 96];
     dom_pre[0..32].copy_from_slice(DOMAIN_SEPARATOR_TYPEHASH.as_slice());
-    dom_pre[63] = 1;
+    dom_pre[53] = 1;
     dom_pre[76..96].copy_from_slice(safe.as_slice());
     assert_eq!(domain, keccak256(dom_pre));
 

@@ -137,12 +137,9 @@ impl BucketCache {
         }
 
         let tmp_path = temp_sibling_path(path);
-        let write_result = (|| -> std::io::Result<()> {
-            let mut file = File::create(&tmp_path)?;
-            file.write_all(&data)?;
-            file.sync_all()?;
-            Ok(())
-        })();
+        let mut file = File::create_new(&tmp_path)?;
+        let write_result = file.write_all(&data).and_then(|()| file.sync_all());
+        drop(file);
 
         if let Err(err) = write_result {
             let _ = fs::remove_file(&tmp_path);

@@ -16,6 +16,7 @@ const SUBKEY_FTS_SK_PRF: u8 = 0x03;
 /// Public signing domain binding a PQGuard root to a specific Safe, guard, owner, chain, and epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SigningContext {
+    /// The guard's immutable `keyChainId()`, including after a network changes its chain ID.
     pub chain_id: u64,
     pub safe: Address,
     pub guard: Address,
