@@ -3,15 +3,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use alloy_primitives::{keccak256, B256, U256};
 use rayon::prelude::*;
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::context::{LocalSecrets, SigningContext};
 use crate::error::SignerError;
 use crate::hash::{
-    derive_guard_pair, derive_salt_r, encode_local_pos_chain, encode_pos_init_tree,
+    derive_salt_r, encode_bgs_sk_pos, encode_local_pos_chain, encode_pos_init_tree,
     encode_pos_link, encode_pos_outer_tree, encode_pos_owner_node, hash_encoder_block,
-    hash_message_compress, hash_s1, hash_s1_secret, hash_t16, init_guard_sk_buf,
-    init_s1_secret_buf, TAG_ENCODER,
+    hash_message_compress, hash_s1, hash_t16, trunc_16, TAG_CHAIN_STEP, TAG_COMBINE, TAG_ENCODER,
+    TAG_GUARD_SK,
 };
 use crate::params::{
     ChainSeed, PubSeed, Root, Signature, Value, B, CW_POW, CW_TABLE_BYTES, DELTA, E_BITS, L, N,
@@ -166,11 +166,65 @@ pub fn search_counter(
     Err(SignerError::CounterExhausted)
 }
 
+/// Reusable scratch buffers for owner/bucket hashing so secret material is overwritten
+/// in place during tree construction and wiped via `ZeroizeOnDrop` on exit.
+#[derive(Zeroize, ZeroizeOnDrop)]
+struct OwnerScratch {
+    k_buf: [u8; 64],
+    s1_buf: [u8; 32],
+    t16_buf: [u8; 48],
+    keccak_out: [u8; 32],
+    g0_pair: [Value; 2],
+    g1: Value,
+    g2: Value,
+}
+
+impl OwnerScratch {
+    fn new(pub_seed: &PubSeed, chain_seed: &ChainSeed, fts_sk_seed: &[u8; 32]) -> Self {
+        let mut k_buf = [0u8; 64];
+        k_buf[0] = TAG_GUARD_SK;
+        k_buf[1..12].copy_from_slice(pub_seed);
+        k_buf[32..64].copy_from_slice(fts_sk_seed);
+
+        let mut s1_buf = [0u8; 32];
+        s1_buf[0] = TAG_CHAIN_STEP;
+        s1_buf[1..12].copy_from_slice(chain_seed);
+
+        let mut t16_buf = [0u8; 48];
+        t16_buf[0] = TAG_COMBINE;
+        t16_buf[1..12].copy_from_slice(chain_seed);
+
+        Self {
+            k_buf,
+            s1_buf,
+            t16_buf,
+            keccak_out: [0u8; 32],
+            g0_pair: [[0u8; N]; 2],
+            g1: [0u8; N],
+            g2: [0u8; N],
+        }
+    }
+
+    #[inline]
+    fn hash_s1_into(&mut self, local_pos: u32, a: &Value, dst: &mut Value) {
+        self.s1_buf[12..16].copy_from_slice(&local_pos.to_be_bytes());
+        self.s1_buf[16..32].copy_from_slice(a);
+        self.keccak_out = keccak256(self.s1_buf).0;
+        dst.copy_from_slice(&self.keccak_out[0..N]);
+    }
+
+    #[inline]
+    fn hash_t16(&mut self, local_pos: u32, a: &Value, b: &Value) -> Value {
+        self.t16_buf[12..16].copy_from_slice(&local_pos.to_be_bytes());
+        self.t16_buf[16..32].copy_from_slice(a);
+        self.t16_buf[32..48].copy_from_slice(b);
+        trunc_16(&keccak256(self.t16_buf).0)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_owner(
-    k_buf: &mut Zeroizing<[u8; 64]>,
-    s1_buf: &mut Zeroizing<[u8; 32]>,
-    chain_seed: &ChainSeed,
+    scratch: &mut OwnerScratch,
     chain_id: u64,
     bk: u16,
     ell: u8,
@@ -181,43 +235,48 @@ fn build_owner(
     let mut nodes = [[0u8; N]; NUM_LEAVES];
     let mut guard_out = [0u8; N];
     let mut sibs_out = [[0u8; N]; L];
-
     let zero_succ = [0u8; N];
 
     for pair_idx in 0..(NUM_LEAVES / 2) {
-        let (g_even_0, g_odd_0) =
-            derive_guard_pair(k_buf, bk, ell, owner, pair_idx as u8, chain_id);
+        let pos = encode_bgs_sk_pos(bk, ell, owner, pair_idx as u8, chain_id);
+        scratch.k_buf[12..24].copy_from_slice(&pos);
+        scratch.keccak_out = keccak256(scratch.k_buf).0;
+        scratch.g0_pair[0].copy_from_slice(&scratch.keccak_out[0..N]);
+        scratch.g0_pair[1].copy_from_slice(&scratch.keccak_out[N..2 * N]);
 
-        for (offset, g0) in [(0usize, g_even_0), (1usize, g_odd_0)] {
+        for offset in 0..2usize {
             let leaf_idx = (2 * pair_idx + offset) as u8;
-            let g1 = hash_s1_secret(
-                s1_buf,
-                encode_local_pos_chain(bk, ell, owner, 0, leaf_idx, 1),
-                &g0,
-            );
-            let g2 = hash_s1_secret(
-                s1_buf,
-                encode_local_pos_chain(bk, ell, owner, 0, leaf_idx, 2),
-                &g1,
-            );
+            let pos1 = encode_local_pos_chain(bk, ell, owner, 0, leaf_idx, 1);
+            let pos2 = encode_local_pos_chain(bk, ell, owner, 0, leaf_idx, 2);
 
-            if let Some((target_leaf, entry)) = witness_req {
-                if leaf_idx == target_leaf {
-                    let e6 = entry & 3;
-                    guard_out = ct_select_guard(&g0, &g1, &g2, 2 - e6);
-                }
-            }
+            scratch.s1_buf[12..16].copy_from_slice(&pos1.to_be_bytes());
+            scratch.s1_buf[16..32].copy_from_slice(&scratch.g0_pair[offset]);
+            scratch.keccak_out = keccak256(scratch.s1_buf).0;
+            scratch.g1.copy_from_slice(&scratch.keccak_out[0..N]);
+
+            scratch.s1_buf[12..16].copy_from_slice(&pos2.to_be_bytes());
+            scratch.s1_buf[16..32].copy_from_slice(&scratch.g1);
+            scratch.keccak_out = keccak256(scratch.s1_buf).0;
+            scratch.g2.copy_from_slice(&scratch.keccak_out[0..N]);
 
             let succ = match succ_roots {
                 Some(roots) => &roots[leaf_idx as usize],
                 None => &zero_succ,
             };
-            nodes[leaf_idx as usize] = hash_t16(
-                chain_seed,
-                encode_pos_link(bk, ell, owner, leaf_idx),
-                &g2,
-                succ,
-            );
+            let g2_copy = scratch.g2;
+            nodes[leaf_idx as usize] =
+                scratch.hash_t16(encode_pos_link(bk, ell, owner, leaf_idx), &g2_copy, succ);
+
+            if let Some((target_leaf, entry)) = witness_req {
+                if leaf_idx == target_leaf {
+                    let e6 = entry & 3;
+                    guard_out =
+                        ct_select_guard(&scratch.g0_pair[offset], &scratch.g1, &scratch.g2, 2 - e6);
+                    scratch.g0_pair[offset].zeroize();
+                    scratch.g1.zeroize();
+                    scratch.g2.zeroize();
+                }
+            }
         }
     }
 
@@ -233,9 +292,10 @@ fn build_owner(
             let depth_bit = 1u8 << (d + 1);
             for (p, node) in nodes.iter_mut().enumerate().take(count) {
                 let node_id = depth_bit | (p as u8);
-                *node = hash_s1(
-                    chain_seed,
+                let prev = *node;
+                scratch.hash_s1_into(
                     encode_local_pos_chain(bk, ell, owner, 1, node_id, 1),
+                    &prev,
                     node,
                 );
             }
@@ -255,11 +315,12 @@ fn build_owner(
         let parent_bit = 1u8 << d;
         for q in 0..parent_count {
             let parent_1idx = parent_bit | (q as u8);
-            nodes[q] = hash_t16(
-                chain_seed,
+            let left = nodes[2 * q];
+            let right = nodes[2 * q + 1];
+            nodes[q] = scratch.hash_t16(
                 encode_pos_owner_node(bk, ell, owner, parent_1idx),
-                &nodes[2 * q],
-                &nodes[2 * q + 1],
+                &left,
+                &right,
             );
         }
     }
@@ -300,8 +361,7 @@ pub fn build_bucket_root_seq(
     chain_id: u64,
     bk: u16,
 ) -> Value {
-    let mut k_buf = init_guard_sk_buf(pub_seed, secrets.fts_sk_seed());
-    let mut s1_buf = init_s1_secret_buf(chain_seed);
+    let mut scratch = OwnerScratch::new(pub_seed, chain_seed, secrets.fts_sk_seed());
 
     let mut next_roots = [[0u8; N]; NUM_OWNERS];
     let mut cur_roots = [[0u8; N]; NUM_OWNERS];
@@ -313,17 +373,7 @@ pub fn build_bucket_root_seq(
             Some(&next_roots)
         };
         for (o, slot) in cur_roots.iter_mut().enumerate() {
-            let (root, _) = build_owner(
-                &mut k_buf,
-                &mut s1_buf,
-                chain_seed,
-                chain_id,
-                bk,
-                ell as u8,
-                o as u8,
-                succ,
-                None,
-            );
+            let (root, _) = build_owner(&mut scratch, chain_id, bk, ell as u8, o as u8, succ, None);
             *slot = root;
         }
         next_roots = cur_roots;
@@ -332,9 +382,7 @@ pub fn build_bucket_root_seq(
     let mut init_roots = [[0u8; N]; NUM_INIT_OWNERS];
     for (o, slot) in init_roots.iter_mut().enumerate() {
         let (root, _) = build_owner(
-            &mut k_buf,
-            &mut s1_buf,
-            chain_seed,
+            &mut scratch,
             chain_id,
             bk,
             0,
@@ -367,20 +415,8 @@ pub fn build_bucket_root_par(
         let layer_roots: Vec<Value> = (0..NUM_OWNERS)
             .into_par_iter()
             .map(|o| {
-                let mut k_buf = init_guard_sk_buf(pub_seed, secrets.fts_sk_seed());
-                let mut s1_buf = init_s1_secret_buf(chain_seed);
-                build_owner(
-                    &mut k_buf,
-                    &mut s1_buf,
-                    chain_seed,
-                    chain_id,
-                    bk,
-                    ell as u8,
-                    o as u8,
-                    succ,
-                    None,
-                )
-                .0
+                let mut scratch = OwnerScratch::new(pub_seed, chain_seed, secrets.fts_sk_seed());
+                build_owner(&mut scratch, chain_id, bk, ell as u8, o as u8, succ, None).0
             })
             .collect();
         next_roots.copy_from_slice(&layer_roots);
@@ -389,12 +425,9 @@ pub fn build_bucket_root_par(
     let init_vec: Vec<Value> = (0..NUM_INIT_OWNERS)
         .into_par_iter()
         .map(|o| {
-            let mut k_buf = init_guard_sk_buf(pub_seed, secrets.fts_sk_seed());
-            let mut s1_buf = init_s1_secret_buf(chain_seed);
+            let mut scratch = OwnerScratch::new(pub_seed, chain_seed, secrets.fts_sk_seed());
             build_owner(
-                &mut k_buf,
-                &mut s1_buf,
-                chain_seed,
+                &mut scratch,
                 chain_id,
                 bk,
                 0,
@@ -438,24 +471,13 @@ fn build_bucket_for_sign(
         let results: Vec<(Value, Option<OwnerWitness>)> = (0..NUM_OWNERS)
             .into_par_iter()
             .map(|o| {
-                let mut k_buf = init_guard_sk_buf(pub_seed, secrets.fts_sk_seed());
-                let mut s1_buf = init_s1_secret_buf(chain_seed);
+                let mut scratch = OwnerScratch::new(pub_seed, chain_seed, secrets.fts_sk_seed());
                 let req = if o as u8 == active_owner {
                     Some((target_leaf, entry))
                 } else {
                     None
                 };
-                build_owner(
-                    &mut k_buf,
-                    &mut s1_buf,
-                    chain_seed,
-                    chain_id,
-                    bk,
-                    ell as u8,
-                    o as u8,
-                    succ,
-                    req,
-                )
+                build_owner(&mut scratch, chain_id, bk, ell as u8, o as u8, succ, req)
             })
             .collect();
 
@@ -474,17 +496,14 @@ fn build_bucket_for_sign(
     let init_results: Vec<(Value, Option<OwnerWitness>)> = (0..NUM_INIT_OWNERS)
         .into_par_iter()
         .map(|o| {
-            let mut k_buf = init_guard_sk_buf(pub_seed, secrets.fts_sk_seed());
-            let mut s1_buf = init_s1_secret_buf(chain_seed);
+            let mut scratch = OwnerScratch::new(pub_seed, chain_seed, secrets.fts_sk_seed());
             let req = if o as u8 == active_init_owner {
                 Some((target_leaf_0, entry_0))
             } else {
                 None
             };
             build_owner(
-                &mut k_buf,
-                &mut s1_buf,
-                chain_seed,
+                &mut scratch,
                 chain_id,
                 bk,
                 0,
@@ -647,11 +666,11 @@ pub fn verify_signature_with_seeds(
     digest: &B256,
     signature: &[u8],
 ) -> Result<(), SignerError> {
-    if epoch == 0 {
-        return Err(SignerError::InvalidEpoch);
-    }
     if signature.len() != SIG_LEN {
         return Err(SignerError::invalid_sig_len(signature.len()));
+    }
+    if epoch == 0 {
+        return Err(SignerError::InvalidEpoch);
     }
 
     let ctr = u32::from_be_bytes([signature[0], signature[1], signature[2], signature[3]]);

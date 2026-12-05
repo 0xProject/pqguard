@@ -134,31 +134,6 @@ pub fn derive_guard_pair(
     (g_even, g_odd)
 }
 
-/// Pre-initializes a reusable zeroizing buffer for Layout `S1` (tag `0x02`, 32 bytes).
-#[inline]
-pub fn init_s1_secret_buf(chain_seed: &ChainSeed) -> Zeroizing<[u8; 32]> {
-    let mut buf = Zeroizing::new([0u8; 32]);
-    buf[0] = TAG_CHAIN_STEP;
-    buf[1..12].copy_from_slice(chain_seed);
-    buf
-}
-
-/// Layout `S1` chain step on secret-derived guard inputs, wiping intermediate buffers.
-#[inline]
-pub fn hash_s1_secret(
-    s1_buf: &mut Zeroizing<[u8; 32]>,
-    local_pos: u32,
-    a: &Value,
-) -> Zeroizing<Value> {
-    s1_buf[12..16].copy_from_slice(&local_pos.to_be_bytes());
-    s1_buf[16..32].copy_from_slice(a);
-
-    let out = Zeroizing::new(keccak256(&**s1_buf).0);
-    let mut val = Zeroizing::new([0u8; N]);
-    val.copy_from_slice(&out[0..N]);
-    val
-}
-
 /// Layout `S1` chain step (tag `0x02`, 32 bytes) on public tree/verification values.
 #[inline]
 pub fn hash_s1(chain_seed: &ChainSeed, local_pos: u32, a: &Value) -> Value {
