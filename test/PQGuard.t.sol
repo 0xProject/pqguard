@@ -352,5 +352,49 @@ contract PQGuardTest is SafeTestBase {
         bytes32 msg14Hash = SafeLib.getMessageHash(safe14, rawMsg);
         bytes memory sigs14 = bytes.concat(_signEcdsa(wallets[0], msg14Hash), _signEcdsa(wallets[1], msg14Hash));
         assertEq(ILegacyErc1271(address(safe14)).isValidSignature(rawMsg, sigs14), bytes4(0x20c13b0b));
+
+        // Both modern and legacy ERC-1271 work on Safe v1.3.0
+        ISafe safe13 = _deploySafeProxy("v130_proxy", v130SafeL2, ownerAddrs, 2, address(0), bytes32(uint256(62)));
+        PQGuardOnePointThree guard13 = _deployGuardV13(safe13, bytes32(uint256(62)));
+        _installGuardAndHandler(safe13, guard13);
+
+        bytes32 msg13Hash = SafeLib.getMessageHash(safe13, abi.encode(appDigest));
+        bytes memory sigs13 = bytes.concat(_signEcdsa(wallets[0], msg13Hash), _signEcdsa(wallets[1], msg13Hash));
+        assertEq(ISignatureValidator(address(safe13)).isValidSignature(appDigest, sigs13), bytes4(0x1626ba7e));
+
+        bytes memory rawMsg13 = bytes("hello-safe-1.3");
+        bytes32 raw13Hash = SafeLib.getMessageHash(safe13, rawMsg13);
+        bytes memory rawSigs13 = bytes.concat(_signEcdsa(wallets[0], raw13Hash), _signEcdsa(wallets[1], raw13Hash));
+        assertEq(ILegacyErc1271(address(safe13)).isValidSignature(rawMsg13, rawSigs13), bytes4(0x20c13b0b));
+    }
+
+    function test_signatureEdgeCasesAndChainIdBound() public {
+        ISafe safe15 = _deploySafeProxy("v150_proxy", v150SafeL2, ownerAddrs, 2, address(0), bytes32(uint256(70)));
+        PQGuardOnePointFive guard = _deployGuardV15(safe15, bytes32(uint256(70)));
+        _installGuardAndHandler(safe15, guard);
+
+        vm.prank(address(safe15));
+        guard.setRoot(wallets[0].addr, bytes16(keccak256("edge-root")), 1);
+
+        bytes32 digest = keccak256("edge-digest");
+
+        // Adversarial v == 0 dynamic offset == type(uint256).max reverts cleanly without panic
+        bytes memory badOffset =
+            bytes.concat(_signContractHeader(wallets[0].addr, type(uint256).max), _signEcdsa(wallets[1], digest));
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureLength.selector, 130, type(uint256).max));
+        guard.verifySignatures(digest, badOffset);
+
+        // Adversarial v == 0 dynamic length == type(uint256).max reverts cleanly without panic
+        bytes memory badLen = bytes.concat(
+            _signContractHeader(wallets[0].addr, 130), _signEcdsa(wallets[1], digest), abi.encode(type(uint256).max)
+        );
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureLength.selector, 0, type(uint256).max));
+        guard.verifySignatures(digest, badLen);
+
+        // chainId >= 2^53 is rejected
+        vm.chainId(1 << 53);
+        bytes memory dummySigs = bytes.concat(_signEcdsa(wallets[0], digest), _signEcdsa(wallets[1], digest));
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.ChainIdTooLarge.selector, uint256(1 << 53)));
+        guard.verifySignatures(digest, dummySigs);
     }
 }
