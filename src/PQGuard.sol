@@ -5,11 +5,11 @@ import {ITransactionGuard} from "@safe/base/GuardManager.sol";
 import {IERC165} from "@safe/interfaces/IERC165.sol";
 import {ISafe} from "@safe/interfaces/ISafe.sol";
 import {Enum} from "@safe/libraries/Enum.sol";
-import {Bgs127Verifier} from "./Bgs127Verifier.sol";
+import {BgsCc127Verifier} from "./BgsCc127Verifier.sol";
 import {IPQGuardVerifier, PQFallbackHandlerLegacy, PQFallbackHandlerOnePointFive} from "./PQFallbackHandler.sol";
 import {EvmVersionDummy, SafeLib} from "./SafeLib.sol";
 
-/// @notice Single-slot packed storage word holding a signer's 128-bit OMNI-BGS-127 root and 32-bit
+/// @notice Single-slot packed storage word holding a signer's 128-bit BGS-CC-127 root and 32-bit
 ///         epoch. Bits are packed only for storage; stack callers pass and return separate values.
 ///
 ///   bit  255                128 127     96 95                  0
@@ -34,7 +34,7 @@ library PackedSignerKeyLib {
 }
 
 /// @title PQGuardBase
-/// @notice Base Safe{Wallet} transaction guard requiring OMNI-BGS-127 post-quantum signatures from
+/// @notice Base Safe{Wallet} transaction guard requiring BGS-CC-127 post-quantum signatures from
 ///         every non-contract signatory that has a registered root.
 ///
 /// System Architecture
@@ -49,15 +49,15 @@ library PackedSignerKeyLib {
 ///      Safe increments `nonce`, verifies `threshold` standard Safe signatures (ascending owner
 ///      order), and calls `PQGuard.checkTransaction`. This Guard recomputes `txHash` using
 ///      `safe.nonce() - 1`, recovers the same `threshold` signatories, and verifies one
-///      `OMNI-BGS-127` signature per signatory that has a nonzero root (unless it is a deployed
+///      `BGS-CC-127` signature per signatory that has a nonzero root (unless it is a deployed
 ///      non-0xef contract signing via `v == 0` or `v == 1`). After execution, `checkAfterExecution`
 ///      verifies that the Safe still points to a pinned singleton and an allowed fallback handler
 ///      (skipping those checks if the Guard was just uninstalled so migration stays atomic).
 ///   2. Root registration and rotation (`setRoot`):
 ///      Callable exclusively by `safe` (`onlySafe`), never directly by a signer's EOA. Requiring
-///      `newEpoch == currentEpoch + 1` prevents both replaying past epochs and jumping near
+///      `expectedEpoch == currentEpoch + 1` prevents both replaying past epochs and jumping near
 ///      `type(uint32).max` to exhaust future rotations. Clearing a root (`newRoot == 0`,
-///      `newEpoch == 0`) keeps `currentEpoch` intact so re-enabling still advances to
+///      `expectedEpoch == 0`) keeps `currentEpoch` intact so re-enabling still advances to
 ///      `currentEpoch + 1`.
 ///   3. ERC-1271 message validation (`PQFallbackHandler` → `verifySignatures`):
 ///      Safe's default `CompatibilityFallbackHandler` calls `safe.checkSignatures` without invoking
@@ -183,18 +183,18 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
         }
     }
 
-    /// @notice Returns the stored 128-bit OMNI-BGS-127 root and 32-bit epoch for `signer`.
+    /// @notice Returns the stored 128-bit BGS-CC-127 root and 32-bit epoch for `signer`.
     function signerKey(address signer) external view returns (bytes16 root, uint32 epoch) {
         PackedSignerKey packed = _signerKeys[signer];
         return (packed.root(), packed.epoch());
     }
 
-    /// @notice Sets, rotates, or clears `signer`'s OMNI-BGS-127 root and epoch.
+    /// @notice Sets, rotates, or clears `signer`'s BGS-CC-127 root and epoch.
     /// @dev Callable exclusively by the Safe itself so a compromised ECDSA key cannot rotate its
-    ///      own root. Activating or rotating requires `newEpoch == currentEpoch + 1` (preventing
-    ///      both stale-transaction overwrites and jumping near `type(uint32).max`). Clearing
-    ///      (`newRoot == 0`) requires `newEpoch == 0` and preserves `currentEpoch`.
-    function setRoot(address signer, bytes16 newRoot, uint32 newEpoch) external onlySafe {
+    ///      own root. Activating or rotating requires `expectedEpoch == currentEpoch + 1`
+    ///      (preventing both stale-transaction overwrites and jumping near `type(uint32).max`).
+    ///      Clearing (`newRoot == 0`) requires `expectedEpoch == 0` and preserves `currentEpoch`.
+    function setRoot(address signer, bytes16 newRoot, uint32 expectedEpoch) external onlySafe {
         if (signer == address(0)) {
             revert InvalidSigner(signer);
         }
@@ -203,18 +203,18 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
             if (_isContract(signer)) {
                 revert ContractSignerNotAllowed(signer);
             }
-            uint256 expectedEpoch;
+            uint256 nextEpoch;
             unchecked {
-                expectedEpoch = uint256(currentEpoch) + 1;
+                nextEpoch = uint256(currentEpoch) + 1;
             }
-            if (uint256(newEpoch) != expectedEpoch) {
-                revert InvalidEpoch(signer, currentEpoch, newEpoch);
+            if (uint256(expectedEpoch) != nextEpoch) {
+                revert InvalidEpoch(signer, currentEpoch, expectedEpoch);
             }
-            _signerKeys[signer] = PackedSignerKeyLib.pack(newRoot, newEpoch);
-            emit RootUpdated(signer, newRoot, newEpoch);
+            _signerKeys[signer] = PackedSignerKeyLib.pack(newRoot, expectedEpoch);
+            emit RootUpdated(signer, newRoot, expectedEpoch);
         } else {
-            if (newEpoch != 0) {
-                revert InvalidEpoch(signer, currentEpoch, newEpoch);
+            if (expectedEpoch != 0) {
+                revert InvalidEpoch(signer, currentEpoch, expectedEpoch);
             }
             _signerKeys[signer] = PackedSignerKeyLib.pack(bytes16(0), currentEpoch);
             emit RootUpdated(signer, bytes16(0), currentEpoch);
@@ -319,11 +319,11 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
     }
 
     /// @dev Recovers the first `threshold` Safe signatories and verifies one tail-appended
-    ///      OMNI-BGS-127 signature per signatory with a nonzero root (skipping deployed non-0xef
+    ///      BGS-CC-127 signature per signatory with a nonzero root (skipping deployed non-0xef
     ///      contracts signing via `v == 0` or `v == 1` to handle counterfactual contracts).
     function _verifySignatures(ISafe safe_, bytes32 digest, bytes calldata signatures) internal view {
         uint256 chainId = block.chainid;
-        if (chainId >= Bgs127Verifier.MAX_CHAIN_ID) {
+        if (chainId >= BgsCc127Verifier.MAX_CHAIN_ID) {
             revert ChainIdTooLarge(chainId);
         }
 
@@ -418,7 +418,7 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
             return;
         }
 
-        uint256 postQuantumLength = requiredCount * Bgs127Verifier.SIGNATURE_LENGTH;
+        uint256 postQuantumLength = requiredCount * BgsCc127Verifier.SIGNATURE_LENGTH;
         uint256 minimumLength = safeSignaturesEnd + postQuantumLength;
         if (signatures.length < minimumLength) {
             revert InvalidSignatureLength(signatures.length, minimumLength);
@@ -433,15 +433,16 @@ abstract contract PQGuardBase is ITransactionGuard, IPQGuardVerifier {
             bytes16 signerRoot = requiredRoots[index];
             uint32 signerEpoch = requiredEpochs[index];
             bytes11 publicSeed =
-                Bgs127Verifier.derivePublicSeed(chainId, address(safe_), address(this), signer, signerEpoch);
-            bytes11 chainSeed = Bgs127Verifier.deriveChainSeed(publicSeed, chainId);
+                BgsCc127Verifier.derivePublicSeed(chainId, address(safe_), address(this), signer, signerEpoch);
+            bytes11 chainSeed = BgsCc127Verifier.deriveChainSeed(publicSeed, chainId);
             bytes calldata postQuantumSignature =
-                signatures[postQuantumCursor:postQuantumCursor + Bgs127Verifier.SIGNATURE_LENGTH];
-            if (!Bgs127Verifier.verify(publicSeed, chainSeed, signerRoot, signerEpoch, digest, postQuantumSignature)) {
+                signatures[postQuantumCursor:postQuantumCursor + BgsCc127Verifier.SIGNATURE_LENGTH];
+            if (!BgsCc127Verifier.verify(publicSeed, chainSeed, signerRoot, signerEpoch, digest, postQuantumSignature))
+            {
                 revert InvalidPqSignature(signer, digest);
             }
             unchecked {
-                postQuantumCursor += Bgs127Verifier.SIGNATURE_LENGTH;
+                postQuantumCursor += BgsCc127Verifier.SIGNATURE_LENGTH;
                 ++index;
             }
         }

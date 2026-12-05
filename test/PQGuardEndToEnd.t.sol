@@ -13,7 +13,7 @@ interface ILegacyErc1271E2E {
     function isValidSignature(bytes calldata data, bytes calldata signature) external view returns (bytes4);
 }
 
-/// @notice End-to-end cross-verification of real Rust-generated OMNI-BGS-127 signatures
+/// @notice End-to-end cross-verification of real Rust-generated BGS-CC-127 signatures
 ///         against PQGuard and real Safe v1.3.0, v1.4.1, and v1.5.0 contracts.
 contract PQGuardEndToEndTest is SafeTestBase {
     string internal vectorsJson;
@@ -69,7 +69,7 @@ contract PQGuardEndToEndTest is SafeTestBase {
 
         bytes memory bumpData = abi.encodeCall(CallTarget.bump, ());
 
-        // Nonce 0: 2-of-3 Safe tx with ECDSA + real Rust OMNI-BGS-127 signatures from both signers
+        // Nonce 0: 2-of-3 Safe tx with ECDSA + real Rust BGS-CC-127 signatures from both signers
         {
             bytes32 h0 = _txHash(safe15, address(target), 0, bumpData, Enum.Operation.Call);
             bytes memory pq0 = _vecBytes("v15_tx0_sig_w0");
