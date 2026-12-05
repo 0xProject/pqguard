@@ -59,7 +59,7 @@ impl SigningContext {
         Ok(self.pub_seed_unchecked())
     }
 
-    /// Derives the 11-byte `chain_seed` via OMNI-BGS-127 Layout `CS` (tag `0x0E`).
+    /// Derives the 11-byte `chain_seed` via BGS-CC-127 Layout `CS` (tag `0x0E`).
     pub fn chain_seed(&self) -> Result<ChainSeed, SignerError> {
         let (_, chain_seed) = self.derived_seeds()?;
         Ok(chain_seed)
@@ -179,7 +179,7 @@ impl fmt::Debug for MasterSeed {
     }
 }
 
-/// Per-context derived OMNI-BGS-127 secret keys. Zeroized automatically on drop.
+/// Per-context derived BGS-CC-127 secret keys. Zeroized automatically on drop.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct LocalSecrets {
     fts_sk_seed: [u8; 32],

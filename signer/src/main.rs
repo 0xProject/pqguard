@@ -17,7 +17,7 @@ const DEFAULT_SEED_ENV: &str = "PQGUARD_MASTER_SEED";
 #[derive(Parser)]
 #[command(
     name = "pqguard-signer",
-    about = "OMNI-BGS-127 post-quantum signer for PQGuard Safe guards"
+    about = "BGS-CC-127 post-quantum signer for PQGuard Safe guards"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -82,7 +82,7 @@ enum Command {
         append_to: Option<String>,
     },
 
-    /// Verify a 1,332-byte OMNI-BGS-127 signature against a context, root, and digest.
+    /// Verify a 1,332-byte BGS-CC-127 signature against a context, root, and digest.
     Verify {
         #[command(flatten)]
         ctx: ContextArgs,
@@ -307,7 +307,17 @@ fn run() -> Result<(), SignerError> {
                     let expected = parse_root("expect_root", &root_hex)?;
                     sync_signer(&master, context, expected, cache.as_deref())?
                 }
-                None => SyncedSigner::open_or_build(&master, context, cache.as_deref())?,
+                None => {
+                    if let Some(path) = &cache {
+                        if path.exists() {
+                            return Err(SignerError::InvalidCache(
+                                "loading an existing cache requires --expect-root to authenticate it"
+                                    .into(),
+                            ));
+                        }
+                    }
+                    SyncedSigner::build(&master, context, cache.as_deref())?
+                }
             };
 
             let sig = signer.sign(&digest)?;

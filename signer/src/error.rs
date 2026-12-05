@@ -5,7 +5,7 @@ use crate::params::{Root, MAX_CHAIN_ID_EXCLUSIVE, SIG_LEN};
 
 #[derive(Debug, Error)]
 pub enum SignerError {
-    #[error("chain_id {0} exceeds OMNI-BGS-127 maximum (< {MAX_CHAIN_ID_EXCLUSIVE})")]
+    #[error("chain_id {0} exceeds BGS-CC-127 maximum (< {MAX_CHAIN_ID_EXCLUSIVE})")]
     InvalidChainId(u64),
 
     #[error("epoch must be >= 1 for an active root (got 0)")]
@@ -32,9 +32,6 @@ pub enum SignerError {
         hex::encode(expected)
     )]
     RootMismatch { expected: Root, actual: Root },
-
-    #[error("master seed does not match cached bucket 0 for expected root")]
-    SeedRootMismatch,
 
     #[error("invalid bucket cache: {0}")]
     InvalidCache(String),

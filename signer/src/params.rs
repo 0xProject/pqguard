@@ -2,7 +2,7 @@ use std::fmt;
 
 use crate::error::SignerError;
 
-/// Normative OMNI-BGS-127 profile identifier baked into `K_master`.
+/// Normative BGS-CC-127 profile identifier baked into `K_master`.
 pub const PROFILE_ID: u8 = 0x01;
 
 /// Truncated hash value width in bytes (128 bits).
@@ -43,7 +43,7 @@ pub const E_BITS: u32 = 47;
 /// Upper bound on the encoder's 32-bit rejection prefix `W >> 224`.
 pub const DELTA: u32 = 49_798;
 
-/// Fixed wire length of an OMNI-BGS-127 signature:
+/// Fixed wire length of a BGS-CC-127 signature:
 /// `4 (ctr) + 16 (R) + 10 * 7 * 16 (layers) + 2 * 16 (u) + 10 * 16 (b)`.
 pub const SIG_LEN: usize = 1332;
 
@@ -110,7 +110,7 @@ pub const fn build_cw_table_u256_be() -> [u8; 32] {
     word
 }
 
-/// Fixed-length `1,332`-byte OMNI-BGS-127 signature.
+/// Fixed-length `1,332`-byte BGS-CC-127 signature.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Signature([u8; SIG_LEN]);
 

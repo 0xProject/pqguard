@@ -7,9 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use alloy_primitives::{Address, B256};
 use subtle::ConstantTimeEq;
 
-use crate::bgs::{
-    build_all_bucket_roots, build_bucket_root_par, compute_outer_root, sign_with_bucket_roots,
-};
+use crate::bgs::{build_all_bucket_roots, compute_outer_root, sign_with_bucket_roots};
 use crate::context::{LocalSecrets, MasterSeed, SigningContext};
 use crate::error::SignerError;
 use crate::params::{Root, Signature, Value, N, NUM_BUCKETS, PROFILE_ID};
@@ -190,33 +188,23 @@ pub struct SyncedSigner {
 impl SyncedSigner {
     /// Synchronizes a signer with an on-chain `(onchain_root, context.epoch)` pair.
     ///
-    /// When `cache_path` holds a valid cache matching `context` and `onchain_root`, synchronization
-    /// verifies the outer tree (`< 1` ms) and checks bucket `0` against `master_seed` (`O(1)`)
-    /// without rebuilding all `1,024` buckets. If the cache is missing or stale, all `1,024`
-    /// buckets are rebuilt, checked against `onchain_root`, and saved atomically only on match.
+    /// When `cache_path` holds a cache matching `context` and `onchain_root`, synchronization
+    /// verifies the outer Merkle tree (`1,023` hashes, `< 1` ms) without rebuilding any bucket.
+    /// A mismatched `master_seed` is caught safely inside `sign()` when the selected bucket fails
+    /// to match its authenticated root. If the cache is missing or stale, all `1,024` buckets are
+    /// rebuilt, checked against `onchain_root`, and saved atomically only on match.
     pub fn sync(
         master_seed: &MasterSeed,
         context: SigningContext,
         onchain_root: Root,
         cache_path: Option<&Path>,
     ) -> Result<Self, SignerError> {
-        let (pub_seed, chain_seed) = context.derived_seeds()?;
+        context.validate()?;
         let secrets = master_seed.derive_local_secrets(&context)?;
 
         if let Some(path) = cache_path {
             if let Ok(cache) = BucketCache::load(path) {
                 if cache.context == context && cache.verify(&onchain_root).is_ok() {
-                    // Checking bucket 0 binds `master_seed` to the authenticated cache in O(1) work.
-                    let bk0 = build_bucket_root_par(
-                        &secrets,
-                        &pub_seed,
-                        &chain_seed,
-                        context.chain_id,
-                        0,
-                    );
-                    if !bool::from(bk0.ct_eq(&cache.bucket_roots[0])) {
-                        return Err(SignerError::SeedRootMismatch);
-                    }
                     return Ok(Self {
                         context,
                         secrets,
@@ -241,39 +229,15 @@ impl SyncedSigner {
         })
     }
 
-    /// Loads a matching cache (checking bucket `0` against `master_seed`) or builds and saves a fresh cache
-    /// when no on-chain root anchor is supplied.
-    pub fn open_or_build(
+    /// Builds a fresh `1,024`-bucket cache from `master_seed` without trusting any existing file,
+    /// optionally saving the built cache atomically to `cache_path`.
+    pub fn build(
         master_seed: &MasterSeed,
         context: SigningContext,
         cache_path: Option<&Path>,
     ) -> Result<Self, SignerError> {
-        let (pub_seed, chain_seed) = context.derived_seeds()?;
+        context.validate()?;
         let secrets = master_seed.derive_local_secrets(&context)?;
-
-        if let Some(path) = cache_path {
-            if let Ok(cache) = BucketCache::load(path) {
-                if cache.context == context {
-                    let bk0 = build_bucket_root_par(
-                        &secrets,
-                        &pub_seed,
-                        &chain_seed,
-                        context.chain_id,
-                        0,
-                    );
-                    if bool::from(bk0.ct_eq(&cache.bucket_roots[0])) {
-                        let root = cache.compute_root()?;
-                        return Ok(Self {
-                            context,
-                            secrets,
-                            cache,
-                            root,
-                        });
-                    }
-                }
-            }
-        }
-
         let cache = BucketCache::build(&secrets, context)?;
         let root = cache.compute_root()?;
         if let Some(path) = cache_path {

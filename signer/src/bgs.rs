@@ -643,7 +643,7 @@ pub fn sign_with_bucket_roots(
     Ok(Signature::from_bytes(sig_bytes))
 }
 
-/// Verifies a raw `1,332`-byte OMNI-BGS-127 signature against `(ctx, root, digest)`.
+/// Verifies a raw `1,332`-byte BGS-CC-127 signature against `(ctx, root, digest)`.
 pub fn verify_signature(
     ctx: &SigningContext,
     root: &Root,

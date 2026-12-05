@@ -87,14 +87,16 @@ fn full_bucket_cache_sign_verify_sync_and_cli_lifecycle() {
         Err(SignerError::RootMismatch { .. })
     ));
 
-    // 4. O(1) synchronization with valid cache and wrong-seed rejection.
+    // 4. O(1) synchronization with valid cache (< 1 ms) and safe mismatch rejection at sign time.
     let synced = sync_signer(&master, ctx, root, Some(&cache_path)).unwrap();
     assert_eq!(synced.root(), root);
 
     let wrong_master = MasterSeed::from_bytes([0xffu8; 32]);
+    let wrong_synced = sync_signer(&wrong_master, ctx, root, Some(&cache_path)).unwrap();
+    let probe_digest = keccak256(b"wrong-seed-probe");
     assert!(matches!(
-        sync_signer(&wrong_master, ctx, root, Some(&cache_path)),
-        Err(SignerError::SeedRootMismatch)
+        wrong_synced.sign(&probe_digest),
+        Err(SignerError::BucketRootMismatch { .. })
     ));
 
     // 5. Sign Safe transaction hash and ERC-1271 hash, verify determinism and cold-vs-cached identity.
@@ -236,6 +238,32 @@ fn full_bucket_cache_sign_verify_sync_and_cli_lifecycle() {
         .output()
         .unwrap();
     assert!(!out_vc_bad_epoch.status.success());
+
+    // CLI sign rejects loading an existing cache without --expect-root
+    let out_sign_no_root = Command::new(bin)
+        .env("TEST_PQ_SEED", seed_hex)
+        .args([
+            "sign",
+            "--chain-id",
+            "31337",
+            "--safe",
+            &safe_hex,
+            "--guard",
+            &guard_hex,
+            "--signer",
+            &signer_hex,
+            "--epoch",
+            "1",
+            "--seed-env",
+            "TEST_PQ_SEED",
+            "--cache",
+            cache_path.to_str().unwrap(),
+            "--digest",
+            &digest1_hex,
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_sign_no_root.status.success());
 
     // CLI sign via --seed-env
     let out_sign_env = Command::new(bin)
