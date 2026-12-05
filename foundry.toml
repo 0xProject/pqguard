@@ -1,0 +1,20 @@
+[profile.default]
+src = "src"
+out = "out"
+libs = ["lib"]
+auto_detect_remappings = false
+auto_detect_solc = false
+solc = "0.8.34"
+evm_version = "osaka"
+optimizer = true
+optimizer_runs = 2_000
+via_ir = true
+bytecode_hash = "none"
+cbor_metadata = false
+
+[profile.default.optimizer_details]
+constantOptimizer = true
+yul = true
+
+[lint]
+lint_on_build = false
