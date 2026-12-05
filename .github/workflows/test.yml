@@ -50,10 +50,8 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
 
-      - name: Check compilation without warnings
-        env:
-          RUSTFLAGS: "-D warnings"
-        run: cargo check --all-targets
+      - name: Check compilation and clippy lints
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Run unit and integration tests
         run: cargo test --release

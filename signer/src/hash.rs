@@ -126,7 +126,7 @@ pub fn derive_guard_pair(
     let pos = encode_bgs_sk_pos(bk, ell, owner, pair_idx, chain_id);
     k_buf[12..24].copy_from_slice(&pos);
 
-    let out = Zeroizing::new(keccak256(&**k_buf).0);
+    let out = Zeroizing::new(keccak256(k_buf.as_slice()).0);
     let mut g_even = Zeroizing::new([0u8; N]);
     let mut g_odd = Zeroizing::new([0u8; N]);
     g_even.copy_from_slice(&out[0..N]);
@@ -165,7 +165,7 @@ pub fn derive_salt_r(pub_seed: &PubSeed, fts_sk_prf: &[u8; 32], digest: &B256) -
     buf[12..44].copy_from_slice(fts_sk_prf);
     buf[44..76].copy_from_slice(digest.as_slice());
 
-    let out = Zeroizing::new(keccak256(&*buf).0);
+    let out = Zeroizing::new(keccak256(buf.as_slice()).0);
     trunc_16(&out)
 }
 

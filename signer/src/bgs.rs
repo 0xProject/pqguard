@@ -209,7 +209,7 @@ impl OwnerScratch {
     fn hash_s1_into(&mut self, local_pos: u32, a: &Value, dst: &mut Value) {
         self.s1_buf[12..16].copy_from_slice(&local_pos.to_be_bytes());
         self.s1_buf[16..32].copy_from_slice(a);
-        self.keccak_out = keccak256(self.s1_buf).0;
+        self.keccak_out = keccak256(self.s1_buf.as_slice()).0;
         dst.copy_from_slice(&self.keccak_out[0..N]);
     }
 
@@ -218,7 +218,7 @@ impl OwnerScratch {
         self.t16_buf[12..16].copy_from_slice(&local_pos.to_be_bytes());
         self.t16_buf[16..32].copy_from_slice(a);
         self.t16_buf[32..48].copy_from_slice(b);
-        trunc_16(&keccak256(self.t16_buf).0)
+        trunc_16(&keccak256(self.t16_buf.as_slice()).0)
     }
 }
 
@@ -240,7 +240,7 @@ fn build_owner(
     for pair_idx in 0..(NUM_LEAVES / 2) {
         let pos = encode_bgs_sk_pos(bk, ell, owner, pair_idx as u8, chain_id);
         scratch.k_buf[12..24].copy_from_slice(&pos);
-        scratch.keccak_out = keccak256(scratch.k_buf).0;
+        scratch.keccak_out = keccak256(scratch.k_buf.as_slice()).0;
         scratch.g0_pair[0].copy_from_slice(&scratch.keccak_out[0..N]);
         scratch.g0_pair[1].copy_from_slice(&scratch.keccak_out[N..2 * N]);
 
@@ -251,12 +251,12 @@ fn build_owner(
 
             scratch.s1_buf[12..16].copy_from_slice(&pos1.to_be_bytes());
             scratch.s1_buf[16..32].copy_from_slice(&scratch.g0_pair[offset]);
-            scratch.keccak_out = keccak256(scratch.s1_buf).0;
+            scratch.keccak_out = keccak256(scratch.s1_buf.as_slice()).0;
             scratch.g1.copy_from_slice(&scratch.keccak_out[0..N]);
 
             scratch.s1_buf[12..16].copy_from_slice(&pos2.to_be_bytes());
             scratch.s1_buf[16..32].copy_from_slice(&scratch.g1);
-            scratch.keccak_out = keccak256(scratch.s1_buf).0;
+            scratch.keccak_out = keccak256(scratch.s1_buf.as_slice()).0;
             scratch.g2.copy_from_slice(&scratch.keccak_out[0..N]);
 
             let succ = match succ_roots {

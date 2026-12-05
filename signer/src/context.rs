@@ -144,7 +144,9 @@ impl MasterSeed {
         preimage[160..192].copy_from_slice(&U256::from(ctx.epoch).to_be_bytes::<32>());
         preimage[192..224].copy_from_slice(&self.0);
 
-        let local_seed = Zeroizing::new(keccak256(&*preimage).0);
+        // Pass slices rather than dereferencing arrays by value so secret preimages are not copied
+        // into unzeroized stack temporaries.
+        let local_seed = Zeroizing::new(keccak256(preimage.as_slice()).0);
         drop(preimage);
 
         let mut k_master = Zeroizing::new([0u8; 64]);
@@ -160,11 +162,11 @@ impl MasterSeed {
         let mut out = Zeroizing::new([0u8; 32]);
 
         k_master[13] = SUBKEY_FTS_SK_SEED;
-        *out = keccak256(&*k_master).0;
+        *out = keccak256(k_master.as_slice()).0;
         secrets.fts_sk_seed.copy_from_slice(&*out);
 
         k_master[13] = SUBKEY_FTS_SK_PRF;
-        *out = keccak256(&*k_master).0;
+        *out = keccak256(k_master.as_slice()).0;
         secrets.fts_sk_prf.copy_from_slice(&*out);
 
         Ok(secrets)
