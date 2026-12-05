@@ -11,6 +11,7 @@ optimizer_runs = 999_999
 via_ir = true
 bytecode_hash = "none"
 cbor_metadata = false
+ignored_error_codes = [2424, 6335]
 
 [profile.default.optimizer_details]
 constantOptimizer = true
