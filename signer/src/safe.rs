@@ -1,4 +1,3 @@
-use alloy_primitives::ruint::UintTryFrom;
 use alloy_primitives::{b256, keccak256, Address, B256, U256};
 
 use crate::error::SignerError;
@@ -19,22 +18,46 @@ pub const SAFE_MSG_TYPEHASH: B256 =
 pub const SAFE_OP_CALL: u8 = 0;
 pub const SAFE_OP_DELEGATE_CALL: u8 = 1;
 
-/// Computes the Safe domain for the live EVM chain ID, an unsigned 256-bit integer.
-pub fn safe_domain_separator<C>(live_chain_id: C, safe: Address) -> B256
-where
-    U256: UintTryFrom<C>,
-{
+/// Unsigned integer convertible infallibly into a 256-bit EVM chain ID.
+pub trait IntoChainId {
+    fn into_u256(self) -> U256;
+}
+
+impl IntoChainId for U256 {
+    #[inline]
+    fn into_u256(self) -> U256 {
+        self
+    }
+}
+
+macro_rules! impl_into_chain_id {
+    ($($t:ty),+ $(,)?) => {
+        $(
+            impl IntoChainId for $t {
+                #[inline]
+                fn into_u256(self) -> U256 {
+                    U256::from(self)
+                }
+            }
+        )+
+    };
+}
+
+impl_into_chain_id!(u8, u16, u32, u64, u128, usize);
+
+/// Computes the Safe EIP-712 domain separator for the live EVM chain ID (an unsigned integer).
+pub fn safe_domain_separator(live_chain_id: impl IntoChainId, safe: Address) -> B256 {
     let mut buf = [0u8; 96];
     buf[0..32].copy_from_slice(DOMAIN_SEPARATOR_TYPEHASH.as_slice());
-    buf[32..64].copy_from_slice(&U256::from(live_chain_id).to_be_bytes::<32>());
+    buf[32..64].copy_from_slice(&live_chain_id.into_u256().to_be_bytes::<32>());
     buf[76..96].copy_from_slice(safe.as_slice());
     keccak256(buf)
 }
 
 /// Computes Safe v1.3+/v1.5 `getTransactionHash(...)` EIP-712 digest.
 #[allow(clippy::too_many_arguments)]
-pub fn safe_tx_hash<C>(
-    live_chain_id: C,
+pub fn safe_tx_hash(
+    live_chain_id: impl IntoChainId,
     safe: Address,
     to: Address,
     value: U256,
@@ -46,10 +69,7 @@ pub fn safe_tx_hash<C>(
     gas_token: Address,
     refund_receiver: Address,
     nonce: U256,
-) -> B256
-where
-    U256: UintTryFrom<C>,
-{
+) -> B256 {
     let data_hash = keccak256(data);
 
     let mut struct_buf = [0u8; 352];
@@ -69,11 +89,8 @@ where
     eip712_digest(safe_domain_separator(live_chain_id, safe), struct_hash)
 }
 
-/// Computes Safe `CompatibilityFallbackHandler.getMessageHashForSafe(safe, message)`.
-pub fn safe_message_hash<C>(live_chain_id: C, safe: Address, message: &[u8]) -> B256
-where
-    U256: UintTryFrom<C>,
-{
+/// Computes Safe `getMessageHashForSafe(safe, message)` for the live EVM chain ID.
+pub fn safe_message_hash(live_chain_id: impl IntoChainId, safe: Address, message: &[u8]) -> B256 {
     let msg_hash = keccak256(message);
     let mut struct_buf = [0u8; 64];
     struct_buf[0..32].copy_from_slice(SAFE_MSG_TYPEHASH.as_slice());
@@ -85,10 +102,7 @@ where
 
 /// Computes Safe ERC-1271 `isValidSignature(bytes32 dataHash, ...)` digest,
 /// encoding `abi.encode(dataHash)` (the raw 32 bytes of `data_hash`) as the Safe message.
-pub fn safe_erc1271_hash<C>(live_chain_id: C, safe: Address, data_hash: B256) -> B256
-where
-    U256: UintTryFrom<C>,
-{
+pub fn safe_erc1271_hash(live_chain_id: impl IntoChainId, safe: Address, data_hash: B256) -> B256 {
     safe_message_hash(live_chain_id, safe, data_hash.as_slice())
 }
 

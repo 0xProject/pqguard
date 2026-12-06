@@ -22,6 +22,6 @@ pub use params::{
 };
 pub use safe::{
     append_pq_signatures, safe_domain_separator, safe_erc1271_hash, safe_message_hash,
-    safe_tx_hash, DOMAIN_SEPARATOR_TYPEHASH, SAFE_MSG_TYPEHASH, SAFE_OP_CALL,
+    safe_tx_hash, IntoChainId, DOMAIN_SEPARATOR_TYPEHASH, SAFE_MSG_TYPEHASH, SAFE_OP_CALL,
     SAFE_OP_DELEGATE_CALL, SAFE_TX_TYPEHASH,
 };
