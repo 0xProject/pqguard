@@ -15,11 +15,13 @@ import {
     PQGuardOnePointFourPointOne,
     PQGuardOnePointThree
 } from "../src/PQGuard.sol";
+import {PQFallbackHandlerBase} from "../src/PQFallbackHandler.sol";
 import {SafeLib, StorageSlot} from "../src/SafeLib.sol";
 import {
     AlwaysValidErc1271,
     CallTarget,
     ISignMessageLib,
+    RawOutcome,
     SafeTestBase,
     SimpleErc1271Signer,
     TestModule
@@ -27,6 +29,10 @@ import {
 
 interface ILegacyErc1271 {
     function isValidSignature(bytes calldata data, bytes calldata signature) external view returns (bytes4);
+}
+
+interface ISimulate {
+    function simulate(address targetContract, bytes calldata calldataPayload) external returns (bytes memory);
 }
 
 interface ITokenCallbacks {
@@ -56,12 +62,12 @@ contract PQGuardTest is SafeTestBase {
             _installGuardV13(safe13L1, SAFE_SINGLETON_FACTORY, bytes32(uint256(1)), wallets);
         assertEq(address(guard13L1.safe()), address(safe13L1));
 
-        // v1.3.0 guard omits IERC165 completely
+        // The v1.3.0 guard has no supportsInterface function
         (bool hasErc165,) =
             address(guard13L1).staticcall(abi.encodeCall(IERC165.supportsInterface, (type(IERC165).interfaceId)));
         assertFalse(hasErc165);
 
-        // Uninstalling and reinstalling v1.3.0 resumes enforcement instead of failing open
+        // A reinstalled v1.3.0 guard enforces the roots that were stored before its removal
         _execTwoOwnerCall(
             safe13L1,
             wallets,
@@ -102,10 +108,13 @@ contract PQGuardTest is SafeTestBase {
         PQGuardOnePointFourPointOne guard14L2 = _deployGuardV14(safe14L2, bytes32(uint256(5)));
         assertEq(address(guard14L2.safe()), address(safe14L2));
 
-        // Passing a v1.3.0 guard to Safe v1.4.1 setGuard reverts because v1.3.0 omits IERC165
+        // Safe v1.4.1 calls supportsInterface inside setGuard. The v1.3.0 guard has no such
+        // function, so the call reverts without data.
         vm.prank(address(safe14L2));
-        vm.expectRevert();
-        safe14L2.setGuard(address(guard13L2));
+        (bool installed, bytes memory revertData) =
+            address(safe14L2).call(abi.encodeCall(safe14L2.setGuard, (address(guard13L2))));
+        assertFalse(installed);
+        assertEq(revertData.length, 0);
 
         // v1.5.0 L1 (with canonical TokenCallbackHandler) & L2 (with paired PQFallbackHandler)
         ISafe safe15L1 =
@@ -185,7 +194,8 @@ contract PQGuardTest is SafeTestBase {
         ISafe wrongSingletonSafe = ISafe(payable(_deployViaFactory(NICKS_FACTORY, bytes32(uint256(99)), proxyInit)));
         wrongSingletonSafe.setup(ownerAddrs, 2, address(0), "", address(0), address(0), 0, payable(address(0)));
 
-        // Constructor defers masterCopy(), so deployment succeeds, while setRoot and normal txs reject the singleton
+        // The constructor does not read the singleton, so deployment succeeds; setRoot and ordinary
+        // transactions reject the singleton
         PQGuardOnePointThree mismatchedGuard =
             _deployGuardV13(wrongSingletonSafe, SAFE_SINGLETON_FACTORY, bytes32(uint256(99)));
         _execTwoOwnerCall(
@@ -212,37 +222,161 @@ contract PQGuardTest is SafeTestBase {
             abi.encodeCall(wrongSingletonSafe.setGuard, (address(0)))
         );
         assertEq(SafeLib.getGuard(wrongSingletonSafe), address(0));
-
-        // Deploying v1.3.0 on chainId >= 2^53 reverts in constructor
-        vm.chainId(1 << 53);
-        vm.prank(SAFE_SINGLETON_FACTORY);
-        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.ChainIdTooLarge.selector, uint256(1 << 53)));
-        new PQGuardOnePointThree(wallet);
     }
 
-    function test_deferredSingletonAndOwnerChecksSupportPreMigrationDeployment() public {
-        // Pre-deploy a v1.4.1 guard for a Safe still running v1.3.0 before migrating its singleton
+    function test_guardForNewerVersionDeploysBeforeSingletonMigration() public {
+        // Deploy a v1.4.1 guard for a Safe that still runs the v1.3.0 singleton
         ISafe safe13 = _deploySafeProxy("v130_proxy", v130SafeL2, ownerAddrs, 2, address(0), bytes32(uint256(12)));
         PQGuardOnePointFourPointOne guard14 = _deployGuardV14(safe13, bytes32(uint256(12)));
+        assertEq(guard14.keyChainId(), block.chainid);
 
-        // While still on v1.3.0 singleton, supportsInterface returns false
+        // While the Safe runs the v1.3.0 singleton, supportsInterface reverts for the Safe
         vm.prank(address(safe13));
-        assertFalse(guard14.supportsInterface(type(ITransactionGuard).interfaceId));
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.UnexpectedSingleton.selector, v130SafeL2));
+        guard14.supportsInterface(type(ITransactionGuard).interfaceId);
 
-        // After migrating singleton slot to v1.4.1, setGuard succeeds
+        // After the singleton slot points to v1.4.1, setGuard succeeds
         vm.store(address(safe13), bytes32(0), bytes32(uint256(uint160(v141SafeL2))));
         _installGuardAndHandler(safe13, guard14);
         assertEq(SafeLib.getGuard(safe13), address(guard14));
+    }
 
-        // If guard or handler is added as an owner, supportsInterface rejects installation
-        ISafe safe15 = _deploySafeProxy("v150_proxy", v150SafeL2, ownerAddrs, 2, address(0), bytes32(uint256(13)));
-        PQGuardOnePointFive guard15 = _deployGuardV15(safe15, bytes32(uint256(13)));
-        vm.startPrank(address(safe15));
-        safe15.addOwnerWithThreshold(guard15.fallbackHandler(), 2);
-        assertFalse(guard15.supportsInterface(type(ITransactionGuard).interfaceId));
-        vm.expectRevert(bytes("GS300"));
-        safe15.setGuard(address(guard15));
-        vm.stopPrank();
+    /// A signature of a signatory that is a contract must be valid under the paired handler exactly
+    /// when it is valid under Safe's `CompatibilityFallbackHandler` of the same version.
+    function test_contractSignatoryGetsTheDataThatSafesOwnHandlerPasses() public {
+        Vm.Wallet memory contractKey = vm.createWallet("contract-signatory-key");
+        address contractSignatory = address(new SimpleErc1271Signer(contractKey.addr));
+        address[] memory signatories = new address[](2);
+        signatories[0] = contractSignatory;
+        signatories[1] = wallets[0].addr;
+
+        ISafe safe13 =
+            _deploySafeProxy("v130_proxy", v130SafeL2, signatories, 2, v130CompatFallback, bytes32(uint256(14)));
+        PQGuardBase guard13 = _deployGuardV13(safe13, SAFE_SINGLETON_FACTORY, bytes32(uint256(14)));
+        ISafe safe14 =
+            _deploySafeProxy("v141_proxy", v141SafeL2, signatories, 2, v141CompatFallback, bytes32(uint256(15)));
+        PQGuardBase guard14 = _deployGuardV14(safe14, bytes32(uint256(15)));
+
+        bytes32 appDigest = keccak256("message-for-a-contract-signatory");
+        bytes memory message = abi.encode(appDigest);
+        // `SimpleErc1271Signer` approves the hash of the bytes that the Safe passes to it. Safe
+        // v1.3.0's handler passes the message, and Safe v1.4.1's passes the `SafeMessage` preimage.
+        bytes32 messageHash13 = SafeLib.getMessageHash(safe13, message);
+        bytes32 messageHash14 = SafeLib.getMessageHash(safe14, message);
+        bytes memory approvesMessage13 =
+            _signWithContractSignatory(contractSignatory, contractKey, keccak256(message), messageHash13);
+        bytes memory approvesPreimage13 =
+            _signWithContractSignatory(contractSignatory, contractKey, messageHash13, messageHash13);
+        bytes memory approvesMessage14 =
+            _signWithContractSignatory(contractSignatory, contractKey, keccak256(message), messageHash14);
+        bytes memory approvesPreimage14 =
+            _signWithContractSignatory(contractSignatory, contractKey, messageHash14, messageHash14);
+
+        // Under Safe's own handlers
+        _assertOnlyFirstIsValid(safe13, appDigest, approvesMessage13, approvesPreimage13);
+        _assertOnlyFirstIsValid(safe14, appDigest, approvesPreimage14, approvesMessage14);
+
+        // Under the paired handlers
+        _installGuardAndHandler(safe13, guard13);
+        _installGuardAndHandler(safe14, guard14);
+        _assertOnlyFirstIsValid(safe13, appDigest, approvesMessage13, approvesPreimage13);
+        _assertOnlyFirstIsValid(safe14, appDigest, approvesPreimage14, approvesMessage14);
+    }
+
+    /// Safe signatures of `messageHash` by `wallets[0]` and of `contractDigest` by `contractSignatory`.
+    function _signWithContractSignatory(
+        address contractSignatory,
+        Vm.Wallet memory contractKey,
+        bytes32 contractDigest,
+        bytes32 messageHash
+    ) internal view returns (bytes memory) {
+        bytes memory contractPart = _signContractHeader(contractSignatory, 130);
+        bytes memory ecdsaPart = _signEcdsa(wallets[0], messageHash);
+        bytes memory contractSignature = _signEcdsa(contractKey, contractDigest);
+        return bytes.concat(
+            contractSignatory < wallets[0].addr ? contractPart : ecdsaPart,
+            contractSignatory < wallets[0].addr ? ecdsaPart : contractPart,
+            bytes32(contractSignature.length),
+            contractSignature
+        );
+    }
+
+    function _assertOnlyFirstIsValid(ISafe safe, bytes32 appDigest, bytes memory valid, bytes memory invalid) internal {
+        assertEq(ISignatureValidator(address(safe)).isValidSignature(appDigest, valid), bytes4(0x1626ba7e));
+        assertEq(ILegacyErc1271(address(safe)).isValidSignature(abi.encode(appDigest), valid), bytes4(0x20c13b0b));
+        vm.expectRevert(bytes("GS024"));
+        ISignatureValidator(address(safe)).isValidSignature(appDigest, invalid);
+        vm.expectRevert(bytes("GS024"));
+        ILegacyErc1271(address(safe)).isValidSignature(abi.encode(appDigest), invalid);
+    }
+
+    /// `simulate` through a Safe must give the same bytes under the paired handler as under Safe's
+    /// `CompatibilityFallbackHandler` of the same version.
+    function test_simulateGivesTheResultOfSafesOwnHandler() public {
+        ISafe[3] memory safes = [
+            _deploySafeProxy("v130_proxy", v130SafeL2, ownerAddrs, 2, v130CompatFallback, bytes32(uint256(16))),
+            _deploySafeProxy("v141_proxy", v141SafeL2, ownerAddrs, 2, v141CompatFallback, bytes32(uint256(17))),
+            _deploySafeProxy("v150_proxy", v150SafeL2, ownerAddrs, 2, v150CompatFallback, bytes32(uint256(18)))
+        ];
+        PQGuardBase[3] memory guards = [
+            PQGuardBase(_deployGuardV13(safes[0], SAFE_SINGLETON_FACTORY, bytes32(uint256(16)))),
+            PQGuardBase(_deployGuardV14(safes[1], bytes32(uint256(17)))),
+            PQGuardBase(_deployGuardV15(safes[2], bytes32(uint256(18))))
+        ];
+        address target = address(new RawOutcome());
+        uint256[6] memory lengths = [uint256(0), 1, 31, 32, 33, 100];
+
+        for (uint256 version; version < 3; ++version) {
+            bytes[12] memory calls;
+            bool[12] memory succeeded;
+            bytes[12] memory results;
+            for (uint256 i; i < 12; ++i) {
+                bytes memory data = new bytes(lengths[i / 2]);
+                for (uint256 j; j < data.length; ++j) {
+                    data[j] = bytes1(uint8(j + 1));
+                }
+                calls[i] =
+                    abi.encodeCall(ISimulate.simulate, (target, abi.encodeCall(RawOutcome.give, (data, i % 2 == 1))));
+                (succeeded[i], results[i]) = address(safes[version]).call(calls[i]);
+                assertEq(succeeded[i], i % 2 == 0);
+            }
+
+            _installGuardAndHandler(safes[version], guards[version]);
+            for (uint256 i; i < 12; ++i) {
+                (bool success, bytes memory result) = address(safes[version]).call(calls[i]);
+                assertEq(success, succeeded[i]);
+                bytes memory expected = results[i];
+                if (version == 2 && !success) {
+                    // Safe v1.5.0's handler appends 32 bytes of leftover memory to the revert data
+                    // of the delegate call. The paired handler does not.
+                    assertEq(expected.length, result.length + 32);
+                    assembly ("memory-safe") {
+                        mstore(expected, mload(result))
+                    }
+                }
+                assertEq(result, expected);
+            }
+        }
+    }
+
+    function test_legacyHandlerRejectsValidationWhileItIsAnOwner() public {
+        ISafe safe14 = _deploySafeProxy("v141_proxy", v141SafeL2, ownerAddrs, 2, address(0), bytes32(uint256(13)));
+        PQGuardOnePointFourPointOne guard14 = _deployGuardV14(safe14, bytes32(uint256(13)));
+        _installGuardAndHandler(safe14, guard14);
+        address handler = guard14.fallbackHandler();
+        vm.prank(address(safe14));
+        safe14.addOwnerWithThreshold(handler, 2);
+
+        // Safe v1.4.1 accepts a v == 1 signature from the caller of checkSignatures. The handler
+        // is that caller, so one real owner signature would otherwise satisfy a threshold of 2.
+        bytes32 appDigest = keccak256("handler-as-owner");
+        bytes32 msgHash = SafeLib.getMessageHash(safe14, abi.encode(appDigest));
+        bytes memory handlerSig = _signApprovedHash(handler);
+        bytes memory ownerSig = _signEcdsa(wallets[0], msgHash);
+        bytes memory sigs =
+            handler < wallets[0].addr ? bytes.concat(handlerSig, ownerSig) : bytes.concat(ownerSig, handlerSig);
+        vm.expectRevert(PQFallbackHandlerBase.FallbackHandlerIsOwner.selector);
+        ISignatureValidator(address(safe14)).isValidSignature(appDigest, sigs);
     }
 
     function test_rejectsWrongFactoryAndWrongVersionAndCompatFallback() public {
@@ -263,10 +397,11 @@ contract PQGuardTest is SafeTestBase {
         (bool ok,) = SAFE_SINGLETON_FACTORY.call(bytes.concat(bytes32(uint256(10)), badVersionInit));
         assertFalse(ok);
 
-        // CompatibilityFallbackHandler is rejected during setGuard (GS300) because it bypasses PQ on ERC-1271
+        // CompatibilityFallbackHandler is rejected during setGuard because it bypasses PQ on ERC-1271.
+        // Safe forwards the guard's revert data.
         PQGuardOnePointFive guard15 = _deployGuardV15(safe15, bytes32(uint256(11)));
         vm.prank(address(safe15));
-        vm.expectRevert(bytes("GS300"));
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.IncorrectFallbackHandler.selector, v150CompatFallback));
         safe15.setGuard(address(guard15));
 
         // Switching to the paired PQFallbackHandler allows setGuard to succeed
@@ -542,7 +677,7 @@ contract PQGuardTest is SafeTestBase {
         assertEq(ILegacyErc1271(address(safe13)).isValidSignature(rawMsg13, rawSigs13), bytes4(0x20c13b0b));
     }
 
-    function test_signatureEdgeCasesAndChainIdBound() public {
+    function test_signatureEdgeCases() public {
         ISafe safe15 = _deploySafeProxy("v150_proxy", v150SafeL2, ownerAddrs, 2, address(0), bytes32(uint256(70)));
         PQGuardOnePointFive guard = _deployGuardV15(safe15, bytes32(uint256(70)));
         _installGuardAndHandler(safe15, guard);
@@ -552,18 +687,48 @@ contract PQGuardTest is SafeTestBase {
 
         bytes32 digest = keccak256("edge-digest");
 
-        // Adversarial v == 0 dynamic offset == type(uint256).max reverts cleanly without panic
+        // A v == 0 payload offset of type(uint256).max reverts with the custom error, not a panic
         bytes memory badOffset =
             bytes.concat(_signContractHeader(wallets[0].addr, type(uint256).max), _signEcdsa(wallets[1], digest));
-        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureLength.selector, 130, type(uint256).max));
+        vm.expectRevert(
+            abi.encodeWithSelector(PQGuardBase.InvalidContractSignature.selector, wallets[0].addr, type(uint256).max)
+        );
         guard.verifySignatures(digest, badOffset);
 
-        // Adversarial v == 0 dynamic length == type(uint256).max reverts cleanly without panic
+        // A v == 0 payload offset inside the static parts is rejected
+        bytes memory insideStatic =
+            bytes.concat(_signContractHeader(wallets[0].addr, 129), _signEcdsa(wallets[1], digest), new bytes(64));
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidContractSignature.selector, wallets[0].addr, 129));
+        guard.verifySignatures(digest, insideStatic);
+
+        // A v == 0 payload length of type(uint256).max reverts with the custom error, not a panic
         bytes memory badLen = bytes.concat(
             _signContractHeader(wallets[0].addr, 130), _signEcdsa(wallets[1], digest), abi.encode(type(uint256).max)
         );
-        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureLength.selector, 0, type(uint256).max));
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidContractSignature.selector, wallets[0].addr, 130));
         guard.verifySignatures(digest, badLen);
+
+        // Signatories must ascend strictly, and a signature that recovers no address is rejected
+        bytes memory sig0 = _signEcdsa(wallets[1], digest);
+        bytes memory sig1 = _signEcdsa(wallets[2], digest);
+        guard.verifySignatures(digest, bytes.concat(sig0, sig1));
+        vm.expectRevert(
+            abi.encodeWithSelector(PQGuardBase.InvalidSignatureOrder.selector, wallets[2].addr, wallets[1].addr)
+        );
+        guard.verifySignatures(digest, bytes.concat(sig1, sig0));
+        vm.expectRevert(
+            abi.encodeWithSelector(PQGuardBase.InvalidSignatureOrder.selector, wallets[1].addr, wallets[1].addr)
+        );
+        guard.verifySignatures(digest, bytes.concat(sig0, sig0));
+        bytes memory unrecoverable = abi.encodePacked(bytes32(0), bytes32(0), uint8(27));
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureOrder.selector, address(0), address(0)));
+        guard.verifySignatures(digest, bytes.concat(sig0, unrecoverable));
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureOrder.selector, address(0), wallets[1].addr));
+        guard.verifySignatures(digest, bytes.concat(unrecoverable, sig0));
+
+        // Fewer bytes than the static parts need
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureLength.selector, 129, 130));
+        guard.verifySignatures(digest, new bytes(129));
 
         // Dirty upper 96 bits in FALLBACK_HANDLER_STORAGE_SLOT are rejected by abi.decode
         bytes32 dirtySlot = bytes32((uint256(1) << 224) | uint256(uint160(guard.fallbackHandler())));
@@ -571,10 +736,5 @@ contract PQGuardTest is SafeTestBase {
         vm.prank(address(safe15));
         vm.expectRevert();
         guard.supportsInterface(type(ITransactionGuard).interfaceId);
-
-        vm.chainId(1 << 53);
-        vm.prank(SAFE_SINGLETON_FACTORY);
-        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.ChainIdTooLarge.selector, uint256(1 << 53)));
-        new PQGuardOnePointFive(safe15);
     }
 }

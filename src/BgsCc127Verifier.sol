@@ -2,76 +2,142 @@
 pragma solidity =0.8.39;
 
 /// @title BgsCc127Verifier
-/// @notice Verifier for the BGS-CC-127 hash-based few-time signature scheme (Ren and Yu,
-///         ePrint 2026/2502, instantiated over Ethereum Keccak-256 at 127-bit query-step security).
+/// @notice Verifier for BGS-CC-127, a hash-based few-time signature scheme. BGS-CC (Ren and Yu,
+///         ePrint 2026/2502) combines bucket thinning (B), guarded sharing (GS), chain encoding
+///         (C) and compression by rejection sampling (C). This library uses it over Keccak-256
+///         with 16-byte tree values. This file is the complete definition of a valid signature.
+///         The signer in `signer/src` implements the same definition.
 ///
-/// Overview of BGS-CC-127
-/// ----------------------
-/// Every protocol hash uses Ethereum `keccak256` with a fixed 1-byte leading role tag and a fixed
-/// byte width so distinct roles never collide. Truncated internal values have width n = 16 bytes
-/// (128 bits), always taking the leftmost 16 bytes `digest[0..16]`.
+/// Key structure
+/// -------------
+/// A "value" is the leftmost 16 bytes of a Keccak-256 output. The public key is the 16-byte root
+/// of a height-10 binary Merkle tree (the "bucket tree") over 2¹⁰ = 1,024 buckets. Each bucket
+/// holds 10 layers of height-6 binary Merkle trees called "owner trees" (64 leaves each):
 ///
-/// The signer's public key is a 16-byte outer Merkle root over 2¹⁰ = 1,024 independent subgraphs
-/// called "buckets". Each bucket contains 10 guarded DAG layers (ℓ ∈ {0..9}):
+///   - Layer 0 has 4 owner trees. Their roots are the leaves of a height-2 binary Merkle tree
+///     (the "initial owner tree"), and the root of that tree is the bucket's leaf in the bucket
+///     tree.
+///   - Layers 1..9 have 64 owner trees each.
+///   - Leaf `i` of every owner tree in layer ℓ combines the end of a secret 2-step hash chain
+///     (the "guard chain" of that leaf) with the root of owner tree `i` in layer ℓ + 1, or with
+///     16 zero bytes in layer 9. All owner trees of one layer therefore share the owner trees of
+///     the next layer.
+///   - Inside an owner tree, a node at depth d ∈ {1..5} passes through a 1-step hash chain (its
+///     "node chain") before it is combined with its sibling. Depth 5 holds the 64 leaves. Depth 0
+///     holds the two children of the root and has no chain.
 ///
-///   - Layer 0 has 2² = 4 initial owner trees (height 6, 2⁶ = 64 leaves each).
-///   - Layers 1..9 each have 64 shared owner trees (height 6, 64 leaves each).
-///   - Leaf `leaf` of owner `owner` at layer ℓ hashes a 2-step leaf guard chain endpoint together
-///     with the root of owner `leaf` in layer ℓ + 1 (or 0¹⁶ at terminal layer ℓ = 9).
-///   - Each owner tree chains internal nodes by 1 step at depths 1..5 and leaves depth 0 unchained
-///     (chain capacities c = (0, 1, 1, 1, 1, 1, 2)).
-///   - Each layer's revealed chain positions obey a constant-sum codeword e = (e₀..e₆) with
-///     0 ≤ eⱼ ≤ cⱼ and ∑ eⱼ = 3 (25 valid codewords packed into `CODEWORD_TABLE`).
+/// What a signature selects and reveals
+/// ------------------------------------
+/// The encoder hash of the message selects one bucket, one owner tree of layer 0, one leaf index
+/// per layer, and one codeword per layer. The leaf index selected in layer ℓ is also the index of
+/// the owner tree used in layer ℓ + 1. A codeword e = (e₁, ..., e₆) gives the number of chain
+/// steps that the verifier performs on the revealed values of one layer: e_d ∈ {0, 1} steps on
+/// the sibling at depth d ∈ {1..5}, and e₆ ∈ {0, 1, 2} steps on the guard value. The signer
+/// reveals each value that many steps before the end of its chain. Every codeword has
+/// e₁ + ... + e₆ = 3, which leaves the 25 codewords of `CODEWORD_TABLE`. Chains only run forward
+/// and all codewords have the same sum, so the values revealed for one codeword cannot be
+/// advanced to fit a different codeword.
 ///
-/// Fixed 1,332-byte signature wire layout
-/// --------------------------------------
+/// For each layer from 9 down to 0 the verifier finishes the guard chain, combines the guard
+/// chain end with the owner tree root computed for the layer below (16 zero bytes at layer 9),
+/// and climbs the owner tree with the 6 revealed siblings. It then climbs the initial owner tree
+/// and the bucket tree and compares the result with the root.
+///
+/// Hash inputs
+/// -----------
+/// Every hash is Keccak-256, and the first input byte is a role tag. Tags 0x01 and 0x04 belong
+/// to the signer's secret derivation (`signer/src/hash.rs`) and never reach this contract.
+///
+///   Role                 Tag   Input                                                       Length
+///   chain step           0x02  tag || publicSeed (11) || position (4) || value (16)        32 B
+///   node combine         0x03  tag || publicSeed (11) || position (4) || left (16)         48 B
+///                              || right (16)
+///   message compression  0x05  tag || publicSeed (11) || salt (16) || zero (4)             96 B
+///                              || root (16) || epoch (4) || zero (12) || digest (32)
+///   encoder              0x06  tag || publicSeed (11) || zero (16) || counter (4)          64 B
+///                              || compressedMessage (32)
+///
+/// A position is a 32-bit big-endian word that is unique for each chain step and each node of
+/// one key (fields listed from the most significant bit):
+///
+///   chain step:    bucket (10) || layer (4) || owner (6) || chain (1) || node (7) || step (2)
+///                  || zero (2)
+///       chain = 0: guard chain of leaf `node` ∈ {0..63}; `step` ∈ {1, 2} is the step produced.
+///       chain = 1: node chain of the owner tree node with heap index `node` = 2^(d + 1) + i,
+///                  where d ∈ {1..5} is its depth and i its index at that depth; `step` = 1.
+///   node combine:  tree (2) || fields (30)
+///       tree = 0:  leaf of an owner tree: bucket (10) || layer (4) || owner (6) || leaf (6)
+///                  || zero (4)
+///       tree = 1:  inner node of an owner tree: bucket (10) || layer (4) || owner (6)
+///                  || parent (6) || zero (4)
+///       tree = 2:  node of the initial owner tree: bucket (10) || parent (2) || zero (18)
+///       tree = 3:  node of the bucket tree: parent (10) || zero (20)
+///       `parent` is the heap index of the node that the hash produces (1 is the tree's root, and
+///       the children of node p are 2p and 2p + 1).
+///
+/// Encoder word
+/// ------------
+/// The encoder hash, read as a 256-bit big-endian integer, has these fields:
+///
+///   bits 255..224  rejection field; the signature is invalid unless it is below
+///                  `REJECTION_THRESHOLD`
+///   bits 223..214  bucket
+///   bits 213..212  owner tree of layer 0
+///   bits 211..152  leaf index of layers 0..9, 6 bits each, layer 0 in the highest bits
+///   bits 151..105  codeword integer; the signature is invalid unless it is below
+///                  `CODEWORD_SPACE`; its base-25 digits, least significant first, are the
+///                  `CODEWORD_TABLE` indices of layers 0..9
+///   bits 104..0    unused
+///
+/// The signer searches for the lowest counter whose encoder word passes both checks.
+///
+/// Signature wire layout (1,332 bytes)
+/// -----------------------------------
 ///   Offset        Width    Field
-///   0..3          4 B      counter (big-endian uint32 rejection-sampling counter)
-///   4..19         16 B     salt R (deterministic per-message salt)
-///   20..1139      1,120 B  10 layers in bottom-up order (ℓ = 9 down to 0), 112 B per layer:
-///                            guardValue (16 B) || sibling[5..0] (6 ⋅ 16 B)
-///   1140..1171    32 B     initialOwnerSiblings[0..1] (height-2 initial owner tree, bottom first)
-///   1172..1331    160 B    outerBucketSiblings[0..9] (height-10 outer bucket tree, bottom first)
+///   0..3          4 B      counter (big-endian)
+///   4..19         16 B     salt
+///   20..1139      1,120 B  layers 9 down to 0, 112 B per layer:
+///                            guard value (16 B) || siblings at depths 5 down to 0 (6 ⋅ 16 B)
+///   1140..1171    32 B     siblings in the initial owner tree, lowest level first
+///   1172..1331    160 B    siblings in the bucket tree, lowest level first
 ///
-/// Assembly scope, unrolling, and memory safety
-/// --------------------------------------------
-/// All framing, seed derivation, message compression (tag 0x05), single-block encoding (tag 0x06),
-/// rejection checks, and base-25 codeword unpacking run in plain Solidity. Inline `memory-safe`
-/// Yul is restricted strictly to the 162 inner tree and chain hashes. The fixed small loops
-/// (guard chain 0..2, height-6 owner tree depths 5..0, height-2 initial owner tree, and height-10
-/// outer bucket tree) are unrolled inside the Yul block to cut ~10.4k gas per verification so a
-/// single signature fits underneath both EIP-7623 and EIP-7976 calldata floors. All memory writes
-/// stay strictly inside Solidity scratch space (bytes 0x00..0x3f):
+/// Memory use
+/// ----------
+/// The 162 chain step and node combine hashes run in inline assembly and write only to Solidity's
+/// scratch space (bytes 0x00..0x3f). The climb of each fixed-height tree is written out level by
+/// level, because a Yul loop or function call would add jumps to each of those hashes.
 ///
 ///   Memory        Width    Field
-///   0x00          1 B      role tag: 0x02 (Layout S1, 32 B) or 0x03 (Layout T16, 48 B)
-///   0x01..0x0b    11 B     chainSeed (written once before the loops; unchanged thereafter)
-///   0x0c..0x0f    4 B      32-bit position encoding (`local_pos`)
-///   0x10..0x1f    16 B     left input value A (kept left-aligned in the upper 128 bits)
-///   0x20..0x2f    16 B     right input value B (kept left-aligned; ignored by 32-byte tag 0x02)
-///   0x30..0x3f    16 B     trailing low bytes of `mstore(0x20, B)`; never read by `keccak256`
+///   0x00          1 B      role tag: 0x02 (32 B hashed) or 0x03 (48 B hashed)
+///   0x01..0x0b    11 B     publicSeed (written once)
+///   0x0c..0x0f    4 B      position
+///   0x10..0x1f    16 B     chain step value, or left node
+///   0x20..0x2f    16 B     right node
+///   0x30..0x3f    16 B     low half of the word written at 0x20; never hashed
+///
+/// A 16-byte value occupies the high half of a stack word. The low half holds unrelated bytes
+/// (the next signature field, or the discarded half of a hash output). Each memory write places
+/// that low half either where the next write replaces it or beyond the hashed length.
 library BgsCc127Verifier {
-    /// @dev Fixed wire length of a BGS-CC-127 signature: 4 + 16 + 10⋅7⋅16 + 2⋅16 + 10⋅16 bytes.
+    /// @dev Wire length of a signature: 4 + 16 + 10⋅7⋅16 + 2⋅16 + 10⋅16 bytes.
     uint256 internal constant SIGNATURE_LENGTH = 1332;
 
-    /// @dev Upper bound on the 32-bit encoder rejection field `W ≫ 224`.
+    /// @dev Exclusive upper bound of the 32-bit rejection field of the encoder word.
     uint256 internal constant REJECTION_THRESHOLD = 49_798;
 
-    /// @dev Exact base-25 codeword space 25¹⁰ used for uniform rejection sampling of `e_val`.
+    /// @dev 25¹⁰, the exclusive upper bound of the codeword integer of the encoder word.
     uint256 internal constant CODEWORD_SPACE = 95_367_431_640_625;
 
-    /// @dev Lexicographically ordered 25-entry codeword table packed one byte per entry (index 0 in
-    ///      the least significant byte). Each byte encodes `e₆ | (e₅ ≪ 2) | ... | (e₁ ≪ 6)`.
+    /// @dev The 25 codewords in lexicographic order of (e₁, ..., e₆), one byte per codeword with
+    ///      index 0 in the least significant byte. A byte is `e₆ | (e₅ ≪ 2) | (e₄ ≪ 3) |
+    ///      (e₃ ≪ 4) | (e₂ ≪ 5) | (e₁ ≪ 6)`.
     uint256 internal constant CODEWORD_TABLE = 0x00000000000000706864615854514c4945423834312c2925221c1915120d0a06;
 
-    /// @dev Exclusive upper bound on chain IDs (2⁵³), matching the 53-bit `original_chainid` width
-    ///      in BGS-CC-127 secret derivation (tag 0x01).
-    uint256 internal constant MAX_CHAIN_ID = 1 << 53;
+    /// @dev Domain separator of `derivePublicSeed`.
+    bytes32 internal constant PUBLIC_SEED_DOMAIN = keccak256("PQGuard.v1.public_seed");
 
-    /// @dev Domain separator for deriving a signer's per-epoch 11-byte `publicSeed`.
-    bytes32 internal constant PUBLIC_SEED_DOMAIN = keccak256("PQGuard.v1.pub_seed");
-
-    /// @dev Derives the 11-byte `publicSeed` bound to `(chainId, safe, guard, signer, epoch)`.
+    /// @dev Derives the 11-byte `publicSeed` of the key that `signer` uses in `epoch` for `safe`
+    ///      under `guard`. The seed enters every hash of that key.
     function derivePublicSeed(uint256 chainId, address safe, address guard, address signer, uint32 epoch)
         internal
         pure
@@ -80,24 +146,13 @@ library BgsCc127Verifier {
         return bytes11(keccak256(abi.encode(PUBLIC_SEED_DOMAIN, chainId, safe, guard, signer, uint256(epoch))));
     }
 
-    /// @dev Derives the 11-byte `chainSeed` via BGS-CC-127 Layout CS (tag 0x0E, 32 bytes):
-    ///      `0x0E (1) || publicSeed (11) || zero (12) || be(chainId, 8)`.
-    function deriveChainSeed(bytes11 publicSeed, uint256 chainId) internal pure returns (bytes11) {
-        return bytes11(keccak256(bytes.concat(bytes1(0x0E), publicSeed, bytes12(0), bytes8(uint64(chainId)))));
-    }
-
-    /// @dev Verifies a BGS-CC-127 signature against a 128-bit outer root and 32-bit epoch.
-    ///      Truncates the final outer combine to 16 bytes (matching every internal node and
-    ///      preserving full 127-bit security) and packs `root (16 B) || epoch (4 B) || zero (12 B)`
-    ///      into Layout M word 1.
-    function verify(
-        bytes11 publicSeed,
-        bytes11 chainSeed,
-        bytes16 root,
-        uint32 epoch,
-        bytes32 digest,
-        bytes calldata signature
-    ) internal pure returns (bool) {
+    /// @dev Returns whether `signature` is a valid BGS-CC-127 signature of `digest` under the key
+    ///      (`publicSeed`, `root`, `epoch`).
+    function verify(bytes11 publicSeed, bytes16 root, uint32 epoch, bytes32 digest, bytes calldata signature)
+        internal
+        pure
+        returns (bool)
+    {
         if (signature.length != SIGNATURE_LENGTH) {
             return false;
         }
@@ -105,16 +160,8 @@ library BgsCc127Verifier {
         bytes4 counter = bytes4(signature[0:4]);
         bytes16 salt = bytes16(signature[4:20]);
 
-        // Layout M (tag 0x05, 96 bytes):
-        //   word0 = 0x05 (1) || publicSeed (11) || salt (16) || zero (4)
-        //   word1 = root (16) || be(epoch, 4) || zero (12)
-        //   word2 = digest (32)
         bytes32 compressedMessage =
             keccak256(bytes.concat(bytes1(0x05), publicSeed, salt, bytes4(0), root, bytes4(epoch), bytes12(0), digest));
-
-        // Layout B (tag 0x06, 64 bytes):
-        //   word0 = 0x06 (1) || publicSeed (11) || zero (16) || counter (4)
-        //   word1 = compressedMessage (32)
         uint256 encoderWord =
             uint256(keccak256(bytes.concat(bytes1(0x06), publicSeed, bytes16(0), counter, compressedMessage)));
 
@@ -127,7 +174,7 @@ library BgsCc127Verifier {
             return false;
         }
 
-        // Unroll base-25 decoding for layers 0..9 and pack the 10 table bytes into one word.
+        // Byte ℓ of `packedCodewords` is the `CODEWORD_TABLE` byte of layer ℓ.
         uint256 packedCodewords;
         unchecked {
             packedCodewords = (CODEWORD_TABLE >> ((codewordInteger % 25) << 3)) & 0xff;
@@ -153,12 +200,11 @@ library BgsCc127Verifier {
 
         bytes32 computedRoot;
 
-        // Inner verification routine: 162 scratch-only Keccak-256 calls (bytes 0x00..0x3f).
-        // Position encodings are pre-shifted by 224 bits (`0xe0`) for direct `mstore(0x0c, pos)`.
-        // Hash values stay left-aligned in the upper 128 bits to eliminate per-hash shifts.
+        // Positions are built already shifted left by 224 bits, so one `mstore(0x0c, position)`
+        // places them at bytes 0x0c..0x0f.
         assembly ("memory-safe") {
-            // Write `0x00 || chainSeed` into 0x00..0x0b once; inner code toggles only byte 0x00.
-            mstore(0x00, shr(0x08, chainSeed))
+            // Bytes 0x01..0x0b keep `publicSeed`; later code rewrites only the tag at byte 0x00.
+            mstore(0x00, shr(0x08, publicSeed))
 
             let cursor := add(0x14, signature.offset)
             let bucket := and(0x3ff, shr(0xd6, encoderWord))
@@ -169,24 +215,25 @@ library BgsCc127Verifier {
             let parent := 0
             let activeNodeId := 0
 
-            // 1. Walk guarded DAG layers from layer 9 down to 0
+            // 1. Layers 9 down to 0
             for { let layer := 0x09 } true { layer := sub(layer, 0x01) } {
                 let leafShift := sub(0xce, mul(0x06, layer))
                 let leaf := and(0x3f, shr(leafShift, encoderWord))
 
-                // Owner is `init_o` (2 bits at bit 212) when layer == 0, else `idx[layer - 1]`
-                // (6 bits at bit `leafShift + 6`). Both sit at `leafShift + 6`; only the mask differs.
+                // The owner tree index is the 2-bit field at bit 212 for layer 0 and the leaf index
+                // of layer `layer - 1` otherwise. Both start at bit `leafShift + 6`; only the width
+                // differs.
                 let ownerMask := 0x3f
                 if iszero(layer) { ownerMask := 0x03 }
                 let owner := and(ownerMask, shr(add(0x06, leafShift), encoderWord))
 
-                let entry := and(0xff, shr(shl(0x03, layer), packedCodewords))
+                let codeword := and(0xff, shr(shl(0x03, layer), packedCodewords))
                 let layerChainBase := or(bucketChainBase, or(shl(0xf2, layer), shl(0xec, owner)))
                 let layerCombineBase := or(bucketCombineBase, or(shl(0xf0, layer), shl(0xea, owner)))
 
-                // 1a. Unrolled leaf guard chain (tag 0x02, kind = 0): advance e₆ ∈ {0, 1, 2} steps
+                // 1a. Guard chain (tag 0x02, chain = 0): e₆ ∈ {0, 1, 2} steps
                 let guardValue := calldataload(cursor)
-                let guardSteps := and(0x03, entry)
+                let guardSteps := and(0x03, codeword)
                 if guardSteps {
                     mstore8(0x00, 0x02)
                     let guardChainBase := or(layerChainBase, shl(0xe4, leaf))
@@ -200,15 +247,16 @@ library BgsCc127Verifier {
                     guardValue := keccak256(0x00, 0x20)
                 }
 
-                // 1b. Leaf link combine (tag 0x03, subrole = 0): bind guard to shared successor root
+                // 1b. Owner tree leaf (tag 0x03, tree = 0): guard chain end with the root from the
+                //     layer below
                 mstore8(0x00, 0x03)
                 mstore(0x0c, or(layerCombineBase, shl(0xe4, leaf)))
                 mstore(0x10, guardValue)
                 mstore(0x20, nextRoot)
                 let node := keccak256(0x00, 0x30)
 
-                // 1c. Unrolled height-6 owner tree (depths 5 down to 0)
-                //     Depths 5..1 carry 1-step edge chains (`c_d = 1`); depth 0 is unchained (`c_0 = 0`).
+                // 1c. Owner tree (tag 0x03, tree = 1), depths 5 down to 0. Depths 5..1 have a
+                //     node chain (tag 0x02, chain = 1); depth 0 has none.
                 let nodeIndex := leaf
                 let ownerNodeBase := or(shl(0xfe, 0x01), layerCombineBase)
                 let internalEdgeBase := or(shl(0xe2, 0x201), layerChainBase)
@@ -220,7 +268,7 @@ library BgsCc127Verifier {
                 mstore(0x0c, or(internalEdgeBase, shl(0xe4, activeNodeId)))
                 mstore(0x10, node)
                 node := keccak256(0x00, 0x20)
-                if and(0x04, entry) {
+                if and(0x04, codeword) {
                     mstore(0x0c, or(internalEdgeBase, shl(0xe4, xor(0x01, activeNodeId))))
                     mstore(0x10, sibling)
                     sibling := keccak256(0x00, 0x20)
@@ -247,7 +295,7 @@ library BgsCc127Verifier {
                 mstore(0x0c, or(internalEdgeBase, shl(0xe4, activeNodeId)))
                 mstore(0x10, node)
                 node := keccak256(0x00, 0x20)
-                if and(0x08, entry) {
+                if and(0x08, codeword) {
                     mstore(0x0c, or(internalEdgeBase, shl(0xe4, xor(0x01, activeNodeId))))
                     mstore(0x10, sibling)
                     sibling := keccak256(0x00, 0x20)
@@ -274,7 +322,7 @@ library BgsCc127Verifier {
                 mstore(0x0c, or(internalEdgeBase, shl(0xe4, activeNodeId)))
                 mstore(0x10, node)
                 node := keccak256(0x00, 0x20)
-                if and(0x10, entry) {
+                if and(0x10, codeword) {
                     mstore(0x0c, or(internalEdgeBase, shl(0xe4, xor(0x01, activeNodeId))))
                     mstore(0x10, sibling)
                     sibling := keccak256(0x00, 0x20)
@@ -301,7 +349,7 @@ library BgsCc127Verifier {
                 mstore(0x0c, or(internalEdgeBase, shl(0xe4, activeNodeId)))
                 mstore(0x10, node)
                 node := keccak256(0x00, 0x20)
-                if and(0x20, entry) {
+                if and(0x20, codeword) {
                     mstore(0x0c, or(internalEdgeBase, shl(0xe4, xor(0x01, activeNodeId))))
                     mstore(0x10, sibling)
                     sibling := keccak256(0x00, 0x20)
@@ -328,7 +376,7 @@ library BgsCc127Verifier {
                 mstore(0x0c, or(internalEdgeBase, shl(0xe4, activeNodeId)))
                 mstore(0x10, node)
                 node := keccak256(0x00, 0x20)
-                if and(0x40, entry) {
+                if and(0x40, codeword) {
                     mstore(0x0c, or(internalEdgeBase, shl(0xe4, xor(0x01, activeNodeId))))
                     mstore(0x10, sibling)
                     sibling := keccak256(0x00, 0x20)
@@ -348,7 +396,7 @@ library BgsCc127Verifier {
                 node := keccak256(0x00, 0x30)
                 nodeIndex := parent
 
-                // Depth 0 (unchained, parent_1idx = 1; tag 0x03 already in byte 0x00)
+                // Depth 0 (no chain; parent = 1; tag 0x03 is already at byte 0x00)
                 sibling := calldataload(add(0x60, cursor))
                 mstore(0x0c, or(ownerNodeBase, shl(0xe4, 0x01)))
                 switch and(0x01, nodeIndex)
@@ -366,7 +414,7 @@ library BgsCc127Verifier {
                 if iszero(layer) { break }
             }
 
-            // 2. Unrolled height-2 initial owner tree (tag 0x03 already in byte 0x00, subrole = 2)
+            // 2. Initial owner tree (tag 0x03 is already at byte 0x00; tree = 2)
             let node := nextRoot
             let nodeIndex := and(0x03, shr(0xd4, encoderWord))
             let initialOwnerBase := or(shl(0xfe, 0x02), bucketCombineBase)
@@ -387,7 +435,7 @@ library BgsCc127Verifier {
             node := keccak256(0x00, 0x30)
             nodeIndex := parent
 
-            // Height 1 (parent_1idx = 1)
+            // Height 1 (parent = 1)
             sibling := calldataload(add(0x10, cursor))
             mstore(0x0c, or(initialOwnerBase, shl(0xf2, 0x01)))
             switch and(0x01, nodeIndex)
@@ -401,7 +449,7 @@ library BgsCc127Verifier {
             }
             node := keccak256(0x00, 0x30)
 
-            // 3. Unrolled height-10 outer bucket tree (tag 0x03 already in byte 0x00, subrole = 3)
+            // 3. Bucket tree (tag 0x03 is already at byte 0x00; tree = 3)
             nodeIndex := bucket
             let outerBucketBase := shl(0xfe, 0x03)
 
@@ -549,7 +597,7 @@ library BgsCc127Verifier {
             node := keccak256(0x00, 0x30)
             nodeIndex := parent
 
-            // Height 9 (parent_1idx = 1)
+            // Height 9 (parent = 1)
             sibling := calldataload(add(0xb0, cursor))
             mstore(0x0c, or(outerBucketBase, shl(0xf4, 0x01)))
             switch and(0x01, nodeIndex)

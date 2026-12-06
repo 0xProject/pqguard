@@ -1,16 +1,16 @@
-use std::fs::{self, File};
-use std::io::{self, BufRead, Read};
-use std::path::{Component, Path, PathBuf};
+use std::fmt::Display;
+use std::fs;
+use std::io::{self, BufRead};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, Bytes, FixedBytes, B256, U256};
 use clap::{Args, Parser, Subcommand};
-use same_file::Handle;
 use zeroize::Zeroizing;
 
 use pqguard_signer::{
-    append_pq_signatures, sync_signer, verify_signature, BucketCache, MasterSeed, Root,
-    SignerError, SigningContext, SyncedSigner, N,
+    append_pq_signatures, verify_signature, BucketCache, MasterSeed, SignerError, SigningContext,
+    SyncedSigner,
 };
 
 const DEFAULT_SEED_ENV: &str = "PQGUARD_MASTER_SEED";
@@ -27,95 +27,107 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Build all 1,024 bucket roots in parallel, write the cache file, and print derived metadata.
+    /// Build the key of one signer and epoch, write its bucket cache file, and print its root.
     BuildCache {
         #[command(flatten)]
-        ctx: ContextArgs,
+        context: ContextArgs,
         #[command(flatten)]
         seed: SeedArgs,
-        /// Output path for the self-authenticating bucket root cache.
+        /// Output path of the bucket cache file. Its directory must exist.
         #[arg(long)]
         cache: PathBuf,
     },
 
-    /// Verify a bucket cache file against an expected 16-byte root in < 1 ms.
+    /// Check a bucket cache file against the root that the guard stores.
     VerifyCache {
-        /// Path to the bucket cache file.
+        /// Path of the bucket cache file.
         #[arg(long)]
         cache: PathBuf,
-        /// Expected 16-byte root (hex, optional 0x prefix).
+        /// The 16-byte root that the guard stores (hex).
         #[arg(long)]
-        expect_root: String,
-        /// Optional guard deployment chain ID to cross-check against cache metadata.
+        expect_root: FixedBytes<16>,
+        /// Fail unless the cache was built for this chain ID.
         #[arg(long)]
-        chain_id: Option<u64>,
-        /// Optional expected Safe address to cross-check against cache metadata.
+        chain_id: Option<U256>,
+        /// Fail unless the cache was built for this Safe.
         #[arg(long)]
-        safe: Option<String>,
-        /// Optional expected PQGuard address to cross-check against cache metadata.
+        safe: Option<Address>,
+        /// Fail unless the cache was built for this guard.
         #[arg(long)]
-        guard: Option<String>,
-        /// Optional expected signer address to cross-check against cache metadata.
+        guard: Option<Address>,
+        /// Fail unless the cache was built for this signer.
         #[arg(long)]
-        signer: Option<String>,
-        /// Optional expected epoch to cross-check against cache metadata.
+        signer: Option<Address>,
+        /// Fail unless the cache was built for this epoch.
         #[arg(long)]
         epoch: Option<u32>,
     },
 
-    /// Sign a 32-byte digest for the configured context, loading or building the bucket cache.
+    /// Sign a 32-byte digest.
     Sign {
         #[command(flatten)]
-        ctx: ContextArgs,
+        context: ContextArgs,
         #[command(flatten)]
         seed: SeedArgs,
-        /// Optional bucket cache file path (reusing an existing file requires --expect-root).
+        /// Bucket cache file. An existing file is used only together with --expect-root.
         #[arg(long)]
         cache: Option<PathBuf>,
-        /// Optional 16-byte on-chain root to synchronize and authenticate against.
+        /// The 16-byte root that the guard stores (hex). Without it the whole key is rebuilt.
         #[arg(long)]
-        expect_root: Option<String>,
-        /// 32-byte digest to sign (hex, optional 0x prefix).
+        expect_root: Option<FixedBytes<16>>,
+        /// The 32-byte digest to sign (hex).
         #[arg(long)]
-        digest: String,
-        /// Optional existing Safe signature bytes (hex) to which the 1,332-byte PQ signature is tail-appended.
+        digest: B256,
+        /// Safe signature bytes (hex) to which the 1,332-byte signature is appended.
         #[arg(long)]
-        append_to: Option<String>,
+        append_to: Option<Bytes>,
     },
 
-    /// Verify a 1,332-byte BGS-CC-127 signature against a context, root, and digest.
+    /// Verify a 1,332-byte signature.
     Verify {
         #[command(flatten)]
-        ctx: ContextArgs,
-        /// 16-byte root (hex, optional 0x prefix).
+        context: ContextArgs,
+        /// The 16-byte root that the guard stores (hex).
         #[arg(long)]
-        root: String,
-        /// 32-byte digest (hex, optional 0x prefix).
+        root: FixedBytes<16>,
+        /// The 32-byte digest (hex).
         #[arg(long)]
-        digest: String,
-        /// 1,332-byte signature (hex, optional 0x prefix).
+        digest: B256,
+        /// The 1,332-byte signature (hex).
         #[arg(long)]
-        signature: String,
+        signature: Bytes,
     },
 }
 
 #[derive(Args)]
 struct ContextArgs {
-    /// Guard deployment chain ID from keyChainId() (< 2^53), used for PQ keys.
+    /// The value that the guard's keyChainId() returns.
     #[arg(long)]
-    chain_id: u64,
-    /// Safe contract address (20-byte hex).
+    chain_id: U256,
+    /// Address of the Safe.
     #[arg(long)]
-    safe: String,
-    /// PQGuard contract address (20-byte hex).
+    safe: Address,
+    /// Address of the guard.
     #[arg(long)]
-    guard: String,
-    /// Safe owner / signer address (20-byte hex).
+    guard: Address,
+    /// Address of the Safe owner who signs.
     #[arg(long)]
-    signer: String,
-    /// Active key epoch (>= 1).
+    signer: Address,
+    /// Epoch of the key (1 or more).
     #[arg(long)]
     epoch: u32,
+}
+
+impl ContextArgs {
+    fn to_context(&self) -> Result<SigningContext, SignerError> {
+        SigningContext::new(
+            self.chain_id,
+            self.safe,
+            self.guard,
+            self.signer,
+            self.epoch,
+        )
+    }
 }
 
 #[derive(Args)]
@@ -133,205 +145,82 @@ struct SeedArgs {
     seed_stdin: bool,
 }
 
-fn strip_0x(s: &str) -> &str {
-    let trimmed = s.trim();
-    trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-        .unwrap_or(trimmed)
-}
-
-fn parse_address(field: &'static str, s: &str) -> Result<Address, SignerError> {
-    let mut bytes = [0u8; 20];
-    hex::decode_to_slice(strip_0x(s), &mut bytes).map_err(|e| SignerError::InvalidHex {
-        field,
-        message: e.to_string(),
-    })?;
-    Ok(Address::from(bytes))
-}
-
-fn parse_root(field: &'static str, s: &str) -> Result<Root, SignerError> {
-    let mut bytes = [0u8; N];
-    hex::decode_to_slice(strip_0x(s), &mut bytes).map_err(|e| SignerError::InvalidHex {
-        field,
-        message: e.to_string(),
-    })?;
-    Ok(bytes)
-}
-
-fn parse_b256(field: &'static str, s: &str) -> Result<B256, SignerError> {
-    let mut bytes = [0u8; 32];
-    hex::decode_to_slice(strip_0x(s), &mut bytes).map_err(|e| SignerError::InvalidHex {
-        field,
-        message: e.to_string(),
-    })?;
-    Ok(B256::from(bytes))
-}
-
-fn parse_bytes(field: &'static str, s: &str) -> Result<Vec<u8>, SignerError> {
-    hex::decode(strip_0x(s)).map_err(|e| SignerError::InvalidHex {
-        field,
-        message: e.to_string(),
-    })
-}
-
-impl ContextArgs {
-    fn to_context(&self) -> Result<SigningContext, SignerError> {
-        let safe = parse_address("safe", &self.safe)?;
-        let guard = parse_address("guard", &self.guard)?;
-        let signer = parse_address("signer", &self.signer)?;
-        SigningContext::new(self.chain_id, safe, guard, signer, self.epoch)
-    }
-}
-
 impl SeedArgs {
-    /// Reads and parses the 32-byte master seed without touching the cache path.
-    ///
-    /// Returns the open file handle when reading from a file or stdin so the caller can reject
-    /// cache output paths that resolve to the same underlying file without creating directories.
-    fn read_master_seed(&self) -> Result<(MasterSeed, Option<Handle>), SignerError> {
-        let (raw, handle) = if let Some(path) = &self.seed_file {
-            let mut file = File::open(path)?;
-            let mut contents = Zeroizing::new(String::new());
-            file.read_to_string(&mut contents)?;
-            let handle = Handle::from_file(file)?;
-            (contents, Some(handle))
+    fn read_master_seed(&self) -> Result<MasterSeed, SignerError> {
+        let hex_seed = if let Some(path) = &self.seed_file {
+            Zeroizing::new(fs::read_to_string(path)?)
         } else if self.seed_stdin {
             let mut line = Zeroizing::new(String::new());
             io::stdin().lock().read_line(&mut line)?;
-            let handle = Handle::stdin()?;
-            (line, Some(handle))
+            line
         } else {
-            let var = self.seed_env.as_deref().unwrap_or(DEFAULT_SEED_ENV);
-            let val = std::env::var(var).map_err(|_| {
-                SignerError::InvalidHex {
-                    field: "master_seed",
-                    message: format!(
-                        "environment variable {var} is not set (use --seed-file, --seed-env, or --seed-stdin)"
-                    ),
-                }
+            let variable = self.seed_env.as_deref().unwrap_or(DEFAULT_SEED_ENV);
+            let value = std::env::var(variable).map_err(|_| SignerError::InvalidHex {
+                field: "master_seed",
+                message: format!(
+                    "environment variable {variable} is not set (use --seed-file, --seed-env, or --seed-stdin)"
+                ),
             })?;
-            (Zeroizing::new(val), None)
+            Zeroizing::new(value)
         };
-
-        Ok((MasterSeed::from_hex(&raw)?, handle))
+        MasterSeed::from_hex(&hex_seed)
     }
 }
 
-/// Resolves `path` to an absolute path by canonicalizing its longest existing ancestor and
-/// lexically normalizing any remaining components (such as `new/../seed`) without mutating disk.
-fn resolve_without_creating(path: &Path) -> io::Result<PathBuf> {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
+/// Fails when the signer cannot or must not write a bucket cache file at `path`: when `path`
+/// exists and is not a bucket cache file, or when its directory does not exist. The signer
+/// replaces the file at a `--cache` path, so the first check keeps a mistyped path, such as
+/// the path of the seed file, from destroying another file. Both checks run before the key is
+/// built, which takes far longer than any other step.
+fn require_writable_cache_path(path: &Path) -> Result<(), SignerError> {
+    let problem = if path.try_exists()? {
+        BucketCache::load(path)
+            .is_err()
+            .then_some("exists and is not a bucket cache file; refusing to replace it")
     } else {
-        std::env::current_dir()?.join(path)
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
+        match directory {
+            Some(directory) if !directory.try_exists()? => {
+                Some("is in a directory that does not exist")
+            }
+            _ => None,
+        }
     };
-
-    // Walk up until we find an existing ancestor so symlinks in existing directories resolve.
-    let mut existing = abs.as_path();
-    let mut tail = Vec::new();
-    while !existing.try_exists()? {
-        match (existing.file_name(), existing.parent()) {
-            (Some(name), Some(parent)) => {
-                tail.push(name.to_os_string());
-                existing = parent;
-            }
-            _ => break,
-        }
-    }
-
-    let mut resolved = if existing.try_exists()? {
-        fs::canonicalize(existing)?
-    } else {
-        existing.to_path_buf()
-    };
-
-    // Replay non-existing tail components (including any `..` segments) lexically.
-    let mut suffix = PathBuf::new();
-    for part in tail.into_iter().rev() {
-        suffix.push(part);
-    }
-    for comp in suffix.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::Normal(seg) => resolved.push(seg),
-            Component::RootDir | Component::Prefix(_) => {}
-        }
-    }
-
-    // Re-collapse any `..` present in `abs` itself (e.g., `existing_dir/missing/../seed`).
-    let mut normalized = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            Component::Normal(seg) => normalized.push(seg),
-            Component::RootDir => normalized.push(Path::new("/")),
-            Component::Prefix(p) => normalized.push(p.as_os_str()),
-        }
-    }
-
-    if resolved.try_exists()? {
-        Ok(resolved)
-    } else if normalized.try_exists()? {
-        fs::canonicalize(normalized)
-    } else {
-        Ok(normalized)
+    match problem {
+        Some(problem) => Err(SignerError::InvalidCache(format!(
+            "{} {problem}",
+            path.display()
+        ))),
+        None => Ok(()),
     }
 }
 
-/// Validates a `--cache` path before creating any directories or performing expensive work.
-fn validate_cache_path(
-    cache: &Path,
-    seed_handle: Option<&Handle>,
-    allow_existing: bool,
+fn require_match<T: PartialEq + Display>(
+    field: &str,
+    cached: T,
+    expected: Option<T>,
 ) -> Result<(), SignerError> {
-    let resolved = resolve_without_creating(cache)?;
-    if resolved.try_exists()? {
-        if resolved.is_dir() {
-            return Err(SignerError::InvalidCache(
-                "--cache path refers to a directory".into(),
-            ));
-        }
-        if let Some(input) = seed_handle {
-            if *input == Handle::from_path(&resolved)? {
-                return Err(SignerError::InvalidCache(
-                    "--cache and the master seed input refer to the same file".into(),
-                ));
-            }
-        }
-        if !allow_existing {
-            return Err(SignerError::InvalidCache(
-                "loading an existing cache requires --expect-root to authenticate it".into(),
-            ));
-        }
+    match expected {
+        Some(expected) if expected != cached => Err(SignerError::InvalidCache(format!(
+            "{field} mismatch: cache has {cached}, expected {expected}"
+        ))),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 fn run() -> Result<(), SignerError> {
-    let cli = Cli::parse();
-
-    match cli.command {
-        Command::BuildCache { ctx, seed, cache } => {
-            let context = ctx.to_context()?;
-            let (master, seed_handle) = seed.read_master_seed()?;
-            validate_cache_path(&cache, seed_handle.as_ref(), true)?;
-
-            let (pub_seed, chain_seed) = context.derived_seeds()?;
-            let built = BucketCache::build_from_master(&master, context)?;
-            let root = built.compute_root()?;
-            built.save_atomic(&cache)?;
-
-            println!("root: 0x{}", hex::encode(root));
-            println!("epoch: {}", context.epoch);
-            println!("pub_seed: 0x{}", hex::encode(pub_seed));
-            println!("chain_seed: 0x{}", hex::encode(chain_seed));
+    match Cli::parse().command {
+        Command::BuildCache {
+            context,
+            seed,
+            cache,
+        } => {
+            let context = context.to_context()?;
+            require_writable_cache_path(&cache)?;
+            let signer = SyncedSigner::build(&seed.read_master_seed()?, context, Some(&cache))?;
+            println!("root: 0x{}", hex::encode(signer.root()));
         }
 
         Command::VerifyCache {
@@ -343,113 +232,63 @@ fn run() -> Result<(), SignerError> {
             signer,
             epoch,
         } => {
-            let expected = parse_root("expect_root", &expect_root)?;
-            let loaded = BucketCache::load(&cache)?;
-            if let Some(id) = chain_id {
-                if loaded.context.chain_id != id {
-                    return Err(SignerError::InvalidCache(format!(
-                        "chain_id mismatch: cache has {}, expected {id}",
-                        loaded.context.chain_id
-                    )));
-                }
-            }
-            if let Some(addr_hex) = safe {
-                let addr = parse_address("safe", &addr_hex)?;
-                if loaded.context.safe != addr {
-                    return Err(SignerError::InvalidCache(format!(
-                        "safe mismatch: cache has {}, expected {addr}",
-                        loaded.context.safe
-                    )));
-                }
-            }
-            if let Some(addr_hex) = guard {
-                let addr = parse_address("guard", &addr_hex)?;
-                if loaded.context.guard != addr {
-                    return Err(SignerError::InvalidCache(format!(
-                        "guard mismatch: cache has {}, expected {addr}",
-                        loaded.context.guard
-                    )));
-                }
-            }
-            if let Some(addr_hex) = signer {
-                let addr = parse_address("signer", &addr_hex)?;
-                if loaded.context.signer != addr {
-                    return Err(SignerError::InvalidCache(format!(
-                        "signer mismatch: cache has {}, expected {addr}",
-                        loaded.context.signer
-                    )));
-                }
-            }
-            if let Some(ep) = epoch {
-                if loaded.context.epoch != ep {
-                    return Err(SignerError::InvalidCache(format!(
-                        "epoch mismatch: cache has {}, expected {ep}",
-                        loaded.context.epoch
-                    )));
-                }
-            }
+            let cache = BucketCache::load(&cache)?;
+            let context = cache.context();
+            require_match("chain_id", context.chain_id(), chain_id)?;
+            require_match("safe", context.safe(), safe)?;
+            require_match("guard", context.guard(), guard)?;
+            require_match("signer", context.signer(), signer)?;
+            require_match("epoch", context.epoch(), epoch)?;
+            cache.verify(&expect_root.0)?;
 
-            let verified = loaded.verify(&expected)?;
-            println!("valid: 0x{}", hex::encode(verified));
-            println!("chain_id: {}", loaded.context.chain_id);
-            println!("safe: {}", loaded.context.safe);
-            println!("guard: {}", loaded.context.guard);
-            println!("signer: {}", loaded.context.signer);
-            println!("epoch: {}", loaded.context.epoch);
+            println!("valid: {expect_root}");
+            println!("chain_id: {}", context.chain_id());
+            println!("safe: {}", context.safe());
+            println!("guard: {}", context.guard());
+            println!("signer: {}", context.signer());
+            println!("epoch: {}", context.epoch());
         }
 
         Command::Sign {
-            ctx,
+            context,
             seed,
             cache,
             expect_root,
             digest,
             append_to,
         } => {
-            let context = ctx.to_context()?;
-            let digest = parse_b256("digest", &digest)?;
-            let expected_root = expect_root
-                .as_deref()
-                .map(|r| parse_root("expect_root", r))
-                .transpose()?;
-            let safe_sigs = append_to
-                .as_deref()
-                .map(|s| parse_bytes("append_to", s))
-                .transpose()?;
-            let (master, seed_handle) = seed.read_master_seed()?;
-
+            let context = context.to_context()?;
             if let Some(path) = &cache {
-                validate_cache_path(path, seed_handle.as_ref(), expected_root.is_some())?;
+                require_writable_cache_path(path)?;
+                if expect_root.is_none() && path.try_exists()? {
+                    return Err(SignerError::InvalidCache(
+                        "an existing cache file can be used only with --expect-root".into(),
+                    ));
+                }
             }
 
-            let signer = match expected_root {
-                Some(expected) => sync_signer(&master, context, expected, cache.as_deref())?,
-                None => SyncedSigner::build(&master, context, cache.as_deref())?,
+            let master_seed = seed.read_master_seed()?;
+            let signer = match expect_root {
+                Some(root) => SyncedSigner::sync(&master_seed, context, root.0, cache.as_deref())?,
+                None => SyncedSigner::build(&master_seed, context, cache.as_deref())?,
             };
-
-            let sig = signer.sign(&digest)?;
-            match safe_sigs {
-                Some(existing) => {
-                    let combined = append_pq_signatures(&existing, &[(context.signer, sig)])?;
-                    println!("0x{}", hex::encode(combined));
+            let signature = signer.sign(&digest)?;
+            let output = match append_to {
+                Some(safe_signatures) => {
+                    append_pq_signatures(&safe_signatures, &[(context.signer(), signature)])?
                 }
-                None => {
-                    println!("0x{}", hex::encode(sig.as_slice()));
-                }
-            }
+                None => signature.as_slice().to_vec(),
+            };
+            println!("0x{}", hex::encode(output));
         }
 
         Command::Verify {
-            ctx,
+            context,
             root,
             digest,
             signature,
         } => {
-            let context = ctx.to_context()?;
-            let root = parse_root("root", &root)?;
-            let digest = parse_b256("digest", &digest)?;
-            let sig_bytes = parse_bytes("signature", &signature)?;
-            verify_signature(&context, &root, &digest, &sig_bytes)?;
+            verify_signature(&context.to_context()?, &root.0, &digest, &signature)?;
             println!("valid");
         }
     }

@@ -1,148 +1,115 @@
+//! Parameters and value types of BGS-CC-127. `src/BgsCc127Verifier.sol` defines the scheme, and
+//! `hash.rs` has the byte layout of each hash input.
+
 use std::fmt;
 
 use crate::error::SignerError;
 
-/// Normative BGS-CC-127 profile identifier baked into `K_master`.
-pub const PROFILE_ID: u8 = 0x01;
+/// Bytes in a tree value: the leftmost 16 bytes of a Keccak-256 output.
+pub(crate) const VALUE_LEN: usize = 16;
+/// Bytes in the public seed that enters every hash of one key.
+pub(crate) const PUBLIC_SEED_LEN: usize = 11;
 
-/// Truncated hash value width in bytes (128 bits).
-pub const N: usize = 16;
+pub(crate) const BUCKET_TREE_HEIGHT: usize = 10;
+pub(crate) const BUCKET_COUNT: usize = 1 << BUCKET_TREE_HEIGHT;
+pub(crate) const INITIAL_OWNER_TREE_HEIGHT: usize = 2;
+/// Owner trees in layer 0 of a bucket.
+pub(crate) const INITIAL_OWNER_COUNT: usize = 1 << INITIAL_OWNER_TREE_HEIGHT;
+pub(crate) const OWNER_TREE_HEIGHT: usize = 6;
+/// Leaves of one owner tree. Leaf `i` links to owner tree `i` of the next layer, so this is also
+/// the number of owner trees in each layer after layer 0.
+pub(crate) const LEAF_COUNT: usize = 1 << OWNER_TREE_HEIGHT;
+pub(crate) const LAYER_COUNT: usize = 10;
 
-/// Outer bucket tree height (`2^10 = 1,024` buckets).
-pub const B: usize = 10;
-pub const NUM_BUCKETS: usize = 1 << B;
+/// Steps in the guard chain of a leaf.
+pub(crate) const GUARD_CHAIN_STEPS: u8 = 2;
+/// Chain steps that the verifier performs in one layer, summed over the six chains of a codeword.
+pub(crate) const CODEWORD_STEP_SUM: u8 = 3;
+pub(crate) const CODEWORD_COUNT: usize = 25;
+/// `CODEWORD_COUNT ^ LAYER_COUNT`, the exclusive upper bound of the codeword integer.
+pub(crate) const CODEWORD_SPACE: u64 = 95_367_431_640_625;
+/// Bit width of the codeword integer in the encoder word.
+pub(crate) const CODEWORD_INTEGER_BITS: u32 = 47;
+/// Exclusive upper bound of the 32-bit rejection field of the encoder word.
+pub(crate) const REJECTION_THRESHOLD: u32 = 49_798;
 
-/// Initial owner tree height at layer 0 (`2^2 = 4` initial owners).
-pub const U: usize = 2;
-pub const NUM_INIT_OWNERS: usize = 1 << U;
+/// Wire length of a signature: a 4-byte counter, then the salt, 7 values for each layer, and one
+/// sibling for each level of the initial owner tree and of the bucket tree.
+pub const SIGNATURE_LEN: usize = 4 + VALUE_LEN
+    * (1 + LAYER_COUNT * (1 + OWNER_TREE_HEIGHT) + INITIAL_OWNER_TREE_HEIGHT + BUCKET_TREE_HEIGHT);
 
-/// Owner tree height (`2^6 = 64` leaves per owner, `64` owners for layers `1..9`).
-pub const L: usize = 6;
-pub const NUM_LEAVES: usize = 1 << L;
-pub const NUM_OWNERS: usize = 1 << L;
+const _: () = {
+    assert!(CODEWORD_SPACE == (CODEWORD_COUNT as u64).pow(LAYER_COUNT as u32));
+    assert!(CODEWORD_SPACE < 1 << CODEWORD_INTEGER_BITS);
+    assert!(SIGNATURE_LEN == 1332);
+};
 
-/// Number of guarded DAG layers (`ell = 0..9`).
-pub const R_DAG: usize = 10;
+pub(crate) type Value = [u8; VALUE_LEN];
+pub(crate) type PublicSeed = [u8; PUBLIC_SEED_LEN];
+/// The 16-byte public key of one signer in one epoch, as the guard stores it.
+pub type Root = [u8; VALUE_LEN];
 
-/// Chain capacities `c = [c_0, c_1, c_2, c_3, c_4, c_5, c_6]`.
-/// `c_0 = 0` keeps the top internal edge unchained to limit cross-leaf splicing.
-pub const CHAIN_CAPACITIES: [u8; L + 1] = [0, 1, 1, 1, 1, 1, 2];
+/// Chain steps that the verifier performs in one layer, packed as one byte of `CODEWORD_TABLE`
+/// in `src/BgsCc127Verifier.sol`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Codeword(u8);
 
-/// Fixed sum `E = sum(e_j)` enforced on every layer codeword.
-pub const FIXED_SUM_E: u8 = 3;
-
-/// Number of valid constant-sum codewords for `c = [0, 1, 1, 1, 1, 1, 2]` and `E = 3`.
-pub const N_CW: usize = 25;
-
-/// `N_CW^R_DAG = 25^10`: upper bound for uniform base-25 rejection sampling.
-pub const CW_POW: u64 = 95_367_431_640_625;
-
-/// Bit width of the encoder's codeword integer `e_val` (`2^47 > 25^10`).
-pub const E_BITS: u32 = 47;
-
-/// Upper bound on the encoder's 32-bit rejection prefix `W >> 224`.
-pub const DELTA: u32 = 49_798;
-
-/// Fixed wire length of a BGS-CC-127 signature:
-/// `4 (ctr) + 16 (R) + 10 * 7 * 16 (layers) + 2 * 16 (u) + 10 * 16 (b)`.
-pub const SIG_LEN: usize = 1332;
-
-/// Exclusive upper bound on chain IDs (`bgs_sk_pos` packs `chain_id` into 53 bits).
-pub const MAX_CHAIN_ID_EXCLUSIVE: u64 = 1u64 << 53;
-
-pub type Value = [u8; N];
-pub type Root = [u8; N];
-pub type PubSeed = [u8; 11];
-pub type ChainSeed = [u8; 11];
-
-/// Programmatically generated lexicographic codeword table for `CW_TABLE`.
-/// Entry `cw` packs `e_6 | (e_5 << 2) | (e_4 << 3) | (e_3 << 4) | (e_2 << 5) | (e_1 << 6)`.
-pub const CW_TABLE_BYTES: [u8; N_CW] = build_cw_table();
-
-/// Big-endian 256-bit representation matching the Solidity `CW_TABLE` constant
-/// (index `0` occupies byte `31`, the least significant byte).
-pub const CW_TABLE_U256_BE: [u8; 32] = build_cw_table_u256_be();
-
-pub const fn build_cw_table() -> [u8; N_CW] {
-    let mut table = [0u8; N_CW];
-    let mut idx = 0usize;
-    let mut e1 = 0u8;
-    while e1 <= CHAIN_CAPACITIES[1] {
-        let mut e2 = 0u8;
-        while e2 <= CHAIN_CAPACITIES[2] {
-            let mut e3 = 0u8;
-            while e3 <= CHAIN_CAPACITIES[3] {
-                let mut e4 = 0u8;
-                while e4 <= CHAIN_CAPACITIES[4] {
-                    let mut e5 = 0u8;
-                    while e5 <= CHAIN_CAPACITIES[5] {
-                        let mut e6 = 0u8;
-                        while e6 <= CHAIN_CAPACITIES[6] {
-                            if e1 + e2 + e3 + e4 + e5 + e6 == FIXED_SUM_E {
-                                table[idx] =
-                                    e6 | (e5 << 2) | (e4 << 3) | (e3 << 4) | (e2 << 5) | (e1 << 6);
-                                idx += 1;
-                            }
-                            e6 += 1;
-                        }
-                        e5 += 1;
-                    }
-                    e4 += 1;
-                }
-                e3 += 1;
-            }
-            e2 += 1;
-        }
-        e1 += 1;
+impl Codeword {
+    /// Steps that the verifier performs on the revealed guard value.
+    pub(crate) fn guard_steps(self) -> u8 {
+        self.0 & 3
     }
-    assert!(idx == N_CW);
+
+    /// Whether the verifier performs the node chain step on the revealed sibling at `depth`.
+    /// Depth 0 has no node chain.
+    pub(crate) fn sibling_step(self, depth: usize) -> bool {
+        debug_assert!((1..OWNER_TREE_HEIGHT).contains(&depth));
+        (self.0 >> (7 - depth)) & 1 == 1
+    }
+}
+
+/// The 25 codewords in lexicographic order of the sibling steps at depths 1 to 5 followed by the
+/// guard steps.
+pub(crate) const CODEWORD_TABLE: [Codeword; CODEWORD_COUNT] = build_codeword_table();
+
+const fn build_codeword_table() -> [Codeword; CODEWORD_COUNT] {
+    let mut table = [Codeword(0); CODEWORD_COUNT];
+    let mut count = 0;
+    // Bit 4 of `sibling_steps` is depth 1 and bit 0 is depth 5, so ascending order of
+    // `sibling_steps` is the lexicographic order.
+    let mut sibling_steps = 0u8;
+    while sibling_steps < 1 << (OWNER_TREE_HEIGHT - 1) {
+        let mut guard_steps = 0u8;
+        while guard_steps <= GUARD_CHAIN_STEPS {
+            if sibling_steps.count_ones() as u8 + guard_steps == CODEWORD_STEP_SUM {
+                table[count] = Codeword((sibling_steps << 2) | guard_steps);
+                count += 1;
+            }
+            guard_steps += 1;
+        }
+        sibling_steps += 1;
+    }
+    assert!(count == CODEWORD_COUNT);
     table
 }
 
-pub const fn build_cw_table_u256_be() -> [u8; 32] {
-    let table = build_cw_table();
-    let mut word = [0u8; 32];
-    let mut i = 0usize;
-    while i < N_CW {
-        word[31 - i] = table[i];
-        i += 1;
-    }
-    word
-}
-
-/// Fixed-length `1,332`-byte BGS-CC-127 signature.
+/// A 1,332-byte BGS-CC-127 signature.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Signature([u8; SIG_LEN]);
+pub struct Signature([u8; SIGNATURE_LEN]);
 
 impl Signature {
-    pub fn from_bytes(bytes: [u8; SIG_LEN]) -> Self {
+    pub(crate) fn from_bytes(bytes: [u8; SIGNATURE_LEN]) -> Self {
         Self(bytes)
     }
 
     pub fn from_slice(slice: &[u8]) -> Result<Self, SignerError> {
-        if slice.len() != SIG_LEN {
-            return Err(SignerError::invalid_sig_len(slice.len()));
-        }
-        let mut bytes = [0u8; SIG_LEN];
-        bytes.copy_from_slice(slice);
-        Ok(Self(bytes))
-    }
-
-    pub fn as_bytes(&self) -> &[u8; SIG_LEN] {
-        &self.0
+        slice
+            .try_into()
+            .map(Self)
+            .map_err(|_| SignerError::invalid_signature_length(slice.len()))
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        &self.0
-    }
-
-    pub fn into_bytes(self) -> [u8; SIG_LEN] {
-        self.0
-    }
-}
-
-impl AsRef<[u8]> for Signature {
-    fn as_ref(&self) -> &[u8] {
         &self.0
     }
 }
@@ -150,5 +117,27 @@ impl AsRef<[u8]> for Signature {
 impl fmt::Debug for Signature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Signature(0x{}..)", hex::encode(&self.0[..8]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codeword_table_equals_the_verifier_constant() {
+        // `CODEWORD_TABLE` of `src/BgsCc127Verifier.sol`; codeword 0 is the last byte.
+        let verifier_constant =
+            hex::decode("00000000000000706864615854514c4945423834312c2925221c1915120d0a06")
+                .unwrap();
+        for (index, codeword) in CODEWORD_TABLE.iter().enumerate() {
+            assert_eq!(codeword.0, verifier_constant[31 - index]);
+
+            let sibling_steps = (1..OWNER_TREE_HEIGHT)
+                .filter(|&depth| codeword.sibling_step(depth))
+                .count() as u8;
+            assert!(codeword.guard_steps() <= GUARD_CHAIN_STEPS);
+            assert_eq!(sibling_steps + codeword.guard_steps(), CODEWORD_STEP_SUM);
+        }
     }
 }

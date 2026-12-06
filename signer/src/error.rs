@@ -1,13 +1,10 @@
 use alloy_primitives::Address;
 use thiserror::Error;
 
-use crate::params::{Root, MAX_CHAIN_ID_EXCLUSIVE, SIG_LEN};
+use crate::params::{Root, SIGNATURE_LEN};
 
 #[derive(Debug, Error)]
 pub enum SignerError {
-    #[error("chain_id {0} exceeds BGS-CC-127 maximum (< {MAX_CHAIN_ID_EXCLUSIVE})")]
-    InvalidChainId(u64),
-
     #[error("epoch must be >= 1 for an active root (got 0)")]
     InvalidEpoch,
 
@@ -50,9 +47,9 @@ pub enum SignerError {
 }
 
 impl SignerError {
-    pub fn invalid_sig_len(actual: usize) -> Self {
+    pub(crate) fn invalid_signature_length(actual: usize) -> Self {
         Self::InvalidSignatureLength {
-            expected: SIG_LEN,
+            expected: SIGNATURE_LEN,
             actual,
         }
     }

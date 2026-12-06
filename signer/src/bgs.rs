@@ -1,794 +1,746 @@
+//! BGS-CC-127 key generation, signing and verification. `src/BgsCc127Verifier.sol` defines the
+//! key structure and the verification procedure that this module follows.
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use alloy_primitives::{keccak256, B256, U256};
+use alloy_primitives::{B256, U256};
 use rayon::prelude::*;
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::context::{LocalSecrets, SigningContext};
+use crate::context::{KeySecrets, SigningContext};
 use crate::error::SignerError;
 use crate::hash::{
-    derive_salt_r, encode_bgs_sk_pos, encode_local_pos_chain, encode_pos_init_tree,
-    encode_pos_link, encode_pos_outer_tree, encode_pos_owner_node, hash_encoder_block,
-    hash_message_compress, hash_s1, hash_t16, trunc_16, TAG_CHAIN_STEP, TAG_COMBINE, TAG_ENCODER,
-    TAG_GUARD_SK,
+    bucket_node_position, compress_message, guard_chain_position, guard_secret_position,
+    initial_owner_node_position, message_salt, node_chain_position, owner_leaf_position,
+    owner_node_position, EncoderHasher, GuardSecretHasher, TreeHasher,
 };
 use crate::params::{
-    ChainSeed, PubSeed, Root, Signature, Value, B, CW_POW, CW_TABLE_BYTES, DELTA, E_BITS, L, N,
-    NUM_BUCKETS, NUM_INIT_OWNERS, NUM_LEAVES, NUM_OWNERS, N_CW, R_DAG, SIG_LEN, U,
+    Codeword, PublicSeed, Root, Signature, Value, BUCKET_COUNT, BUCKET_TREE_HEIGHT, CODEWORD_COUNT,
+    CODEWORD_INTEGER_BITS, CODEWORD_SPACE, CODEWORD_TABLE, GUARD_CHAIN_STEPS, INITIAL_OWNER_COUNT,
+    INITIAL_OWNER_TREE_HEIGHT, LAYER_COUNT, LEAF_COUNT, OWNER_TREE_HEIGHT, REJECTION_THRESHOLD,
+    SIGNATURE_LEN, VALUE_LEN,
 };
 
-const SEARCH_BLOCK_SIZE: u64 = 65_536;
-const SEARCH_TOTAL_BLOCKS: u64 = (1u64 << 32) / SEARCH_BLOCK_SIZE;
-const EARLY_ABORT_POLL_MASK: u64 = 0xfff;
+const COUNTER_BLOCK_SIZE: u64 = 1 << 16;
+const COUNTER_BLOCK_COUNT: u64 = (1 << 32) / COUNTER_BLOCK_SIZE;
+/// A search thread looks for a result from a lower block once every this many counters.
+const COUNTER_POLL_INTERVAL: u64 = 1 << 12;
 
-/// Decoded single-block encoder output for a qualifying counter.
+/// The path that one encoder word selects through one bucket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DecodedBlock {
-    pub bk: u16,
-    pub init_o: u8,
-    pub idx: [u8; R_DAG],
-    pub cw: [u8; R_DAG],
+struct Selection {
+    bucket: u16,
+    /// Owner tree of layer 0.
+    initial_owner: u8,
+    /// Leaf index in each layer.
+    leaves: [u8; LAYER_COUNT],
+    codewords: [Codeword; LAYER_COUNT],
 }
 
-#[derive(Clone, Copy)]
-struct OwnerWitness {
-    guard: Value,
-    sibs: [Value; L],
-}
-
-struct BucketWitness {
-    layers: [OwnerWitness; R_DAG],
-    init_sibs: [Value; U],
-}
-
-/// Selects `g_{target_step}` among `(g0, g1, g2)` in constant time without secret-dependent branches.
-pub fn ct_select_guard(g0: &Value, g1: &Value, g2: &Value, target_step: u8) -> Value {
-    debug_assert!(target_step <= 2);
-    let is_0 = target_step.ct_eq(&0u8);
-    let is_1 = target_step.ct_eq(&1u8);
-    let is_2 = target_step.ct_eq(&2u8);
-
-    let mut selected = [0u8; N];
-    for i in 0..N {
-        let mut byte = 0u8;
-        byte.conditional_assign(&g0[i], is_0);
-        byte.conditional_assign(&g1[i], is_1);
-        byte.conditional_assign(&g2[i], is_2);
-        selected[i] = byte;
+impl Selection {
+    /// The owner tree of `layer`: the leaf index of the layer before it.
+    fn owner(&self, layer: usize) -> u8 {
+        match layer {
+            0 => self.initial_owner,
+            _ => self.leaves[layer - 1],
+        }
     }
-    selected
 }
 
-#[inline]
-fn ct_select_value(if_false: &Value, if_true: &Value, choice: Choice) -> Value {
-    let mut out = [0u8; N];
-    for i in 0..N {
-        out[i] = u8::conditional_select(&if_false[i], &if_true[i], choice);
-    }
-    out
-}
-
-/// Decodes a 32-byte Layout `B` encoder digest, returning `None` if either rejection check fails.
-pub fn decode_encoder_output(hash_be: &[u8; 32]) -> Option<DecodedBlock> {
-    let rej = u32::from_be_bytes([hash_be[0], hash_be[1], hash_be[2], hash_be[3]]);
-    if rej >= DELTA {
+/// Reads the fields of an encoder word. Returns `None` when the word fails a rejection check.
+fn decode_selection(encoder_word: &[u8; 32]) -> Option<Selection> {
+    // Nearly every word fails this check, so it runs before the 256-bit conversion.
+    let rejection_field = u32::from_be_bytes(encoder_word[..4].try_into().expect("4 bytes"));
+    if rejection_field >= REJECTION_THRESHOLD {
         return None;
     }
 
-    let w = U256::from_be_bytes(*hash_be);
-    let e_mask = U256::from((1u64 << E_BITS) - 1);
-    let mut e_val = ((w >> 105usize) & e_mask).to::<u64>();
-    if e_val >= CW_POW {
+    let word = U256::from_be_bytes(*encoder_word);
+    let field = |lowest_bit: usize, width: u32| -> u64 {
+        (word >> lowest_bit).as_limbs()[0] & ((1 << width) - 1)
+    };
+
+    let mut codeword_integer = field(105, CODEWORD_INTEGER_BITS);
+    if codeword_integer >= CODEWORD_SPACE {
         return None;
     }
-
-    let bk = ((w >> 214usize) & U256::from(0x3ffu64)).to::<u16>();
-    let init_o = ((w >> 212usize) & U256::from(0x3u64)).to::<u8>();
-
-    let mut idx = [0u8; R_DAG];
-    for (ell, slot) in idx.iter_mut().enumerate() {
-        *slot = ((w >> (206usize - 6 * ell)) & U256::from(0x3fu64)).to::<u8>();
+    let mut codewords = [CODEWORD_TABLE[0]; LAYER_COUNT];
+    for codeword in &mut codewords {
+        *codeword = CODEWORD_TABLE[(codeword_integer % CODEWORD_COUNT as u64) as usize];
+        codeword_integer /= CODEWORD_COUNT as u64;
     }
 
-    let mut cw = [0u8; R_DAG];
-    for slot in &mut cw {
-        *slot = (e_val % (N_CW as u64)) as u8;
-        e_val /= N_CW as u64;
+    let mut leaves = [0u8; LAYER_COUNT];
+    for (layer, leaf) in leaves.iter_mut().enumerate() {
+        *leaf = field(206 - 6 * layer, 6) as u8;
     }
-    debug_assert_eq!(e_val, 0);
 
-    Some(DecodedBlock {
-        bk,
-        init_o,
-        idx,
-        cw,
+    Some(Selection {
+        bucket: field(214, 10) as u16,
+        initial_owner: field(212, 2) as u8,
+        leaves,
+        codewords,
     })
 }
 
-/// Deterministically finds the smallest qualifying `ctr` in `0..=u32::MAX`.
+/// Finds the lowest counter whose encoder word passes both rejection checks.
 ///
-/// Consecutive blocks of `65,536` counters run in parallel waves so that whenever a wave finds
-/// a match, every strictly lower block has also completed, guaranteeing the global minimum `ctr`.
-pub fn search_counter(
-    pub_seed: &PubSeed,
-    m_prime: &B256,
-) -> Result<(u32, DecodedBlock), SignerError> {
-    let wave_blocks = (rayon::current_num_threads().max(1) as u64).min(SEARCH_TOTAL_BLOCKS);
-    let best_ctr = AtomicU64::new(u64::MAX);
+/// Blocks of consecutive counters run in parallel, one wave of blocks at a time. A wave ends
+/// only after every block in it has finished or has seen a result from a lower block, so the
+/// lowest result of the first wave that has one is the lowest counter overall.
+fn search_counter(
+    public_seed: &PublicSeed,
+    compressed_message: &[u8; 32],
+) -> Result<(u32, Selection), SignerError> {
+    let blocks_per_wave = (rayon::current_num_threads() as u64).clamp(1, COUNTER_BLOCK_COUNT);
+    let lowest_found = AtomicU64::new(u64::MAX);
 
-    let mut base_block = 0u64;
-    while base_block < SEARCH_TOTAL_BLOCKS {
-        let end_block = (base_block + wave_blocks).min(SEARCH_TOTAL_BLOCKS);
-
-        (base_block..end_block)
-            .into_par_iter()
-            .for_each(|block_idx| {
-                let start = block_idx * SEARCH_BLOCK_SIZE;
-                if start >= best_ctr.load(Ordering::Relaxed) {
+    let mut wave_start = 0;
+    while wave_start < COUNTER_BLOCK_COUNT {
+        let wave_end = (wave_start + blocks_per_wave).min(COUNTER_BLOCK_COUNT);
+        (wave_start..wave_end).into_par_iter().for_each(|block| {
+            let block_start = block * COUNTER_BLOCK_SIZE;
+            let mut hasher = EncoderHasher::new(public_seed, compressed_message);
+            for counter in block_start..block_start + COUNTER_BLOCK_SIZE {
+                if counter % COUNTER_POLL_INTERVAL == 0
+                    && lowest_found.load(Ordering::Relaxed) < block_start
+                {
                     return;
                 }
-                let end = start + SEARCH_BLOCK_SIZE;
-
-                let mut buf = [0u8; 64];
-                buf[0] = TAG_ENCODER;
-                buf[1..12].copy_from_slice(pub_seed);
-                buf[32..64].copy_from_slice(m_prime.as_slice());
-
-                for ctr in start..end {
-                    if (ctr & EARLY_ABORT_POLL_MASK) == 0
-                        && start >= best_ctr.load(Ordering::Relaxed)
-                    {
-                        return;
-                    }
-                    buf[28..32].copy_from_slice(&(ctr as u32).to_be_bytes());
-                    let h = keccak256(buf).0;
-                    // Reject >99.998% of candidates on the top 32 bits before constructing U256.
-                    let rej = u32::from_be_bytes([h[0], h[1], h[2], h[3]]);
-                    if rej < DELTA && decode_encoder_output(&h).is_some() {
-                        best_ctr.fetch_min(ctr, Ordering::AcqRel);
-                        return;
-                    }
+                if decode_selection(&hasher.encoder_word(counter as u32)).is_some() {
+                    lowest_found.fetch_min(counter, Ordering::Relaxed);
+                    return;
                 }
-            });
+            }
+        });
 
-        let found = best_ctr.load(Ordering::Acquire);
-        if found != u64::MAX {
-            let ctr = found as u32;
-            let h = hash_encoder_block(pub_seed, m_prime, ctr);
-            let decoded = decode_encoder_output(&h).expect("best_ctr already qualified");
-            return Ok((ctr, decoded));
+        let counter = lowest_found.load(Ordering::Relaxed);
+        if counter != u64::MAX {
+            let counter = counter as u32;
+            let encoder_word =
+                EncoderHasher::new(public_seed, compressed_message).encoder_word(counter);
+            let selection =
+                decode_selection(&encoder_word).expect("the search accepted this counter");
+            return Ok((counter, selection));
         }
-
-        base_block = end_block;
+        wave_start = wave_end;
     }
 
     Err(SignerError::CounterExhausted)
 }
 
-/// Reusable scratch buffers for owner/bucket hashing so secret material is overwritten
-/// in place during tree construction and wiped via `ZeroizeOnDrop` on exit.
-#[derive(Zeroize, ZeroizeOnDrop)]
-struct OwnerScratch {
-    k_buf: [u8; 64],
-    s1_buf: [u8; 32],
-    t16_buf: [u8; 48],
-    keccak_out: [u8; 32],
-    g0_pair: [Value; 2],
-    g1: Value,
-    g2: Value,
-}
-
-impl OwnerScratch {
-    fn new(pub_seed: &PubSeed, chain_seed: &ChainSeed, fts_sk_seed: &[u8; 32]) -> Self {
-        let mut k_buf = [0u8; 64];
-        k_buf[0] = TAG_GUARD_SK;
-        k_buf[1..12].copy_from_slice(pub_seed);
-        k_buf[32..64].copy_from_slice(fts_sk_seed);
-
-        let mut s1_buf = [0u8; 32];
-        s1_buf[0] = TAG_CHAIN_STEP;
-        s1_buf[1..12].copy_from_slice(chain_seed);
-
-        let mut t16_buf = [0u8; 48];
-        t16_buf[0] = TAG_COMBINE;
-        t16_buf[1..12].copy_from_slice(chain_seed);
-
-        Self {
-            k_buf,
-            s1_buf,
-            t16_buf,
-            keccak_out: [0u8; 32],
-            g0_pair: [[0u8; N]; 2],
-            g1: [0u8; N],
-            g2: [0u8; N],
+/// Returns `states[index]` without a branch or a memory access that depends on `index`.
+fn select_guard_state(states: &[Value; GUARD_CHAIN_STEPS as usize + 1], index: u8) -> Value {
+    debug_assert!(index <= GUARD_CHAIN_STEPS);
+    let mut selected = [0u8; VALUE_LEN];
+    for (state_index, state) in states.iter().enumerate() {
+        let is_selected = index.ct_eq(&(state_index as u8));
+        for (selected_byte, state_byte) in selected.iter_mut().zip(state) {
+            selected_byte.conditional_assign(state_byte, is_selected);
         }
     }
+    selected
+}
 
-    #[inline]
-    fn hash_s1_into(&mut self, local_pos: u32, a: &Value, dst: &mut Value) {
-        self.s1_buf[12..16].copy_from_slice(&local_pos.to_be_bytes());
-        self.s1_buf[16..32].copy_from_slice(a);
-        self.keccak_out = keccak256(self.s1_buf.as_slice()).0;
-        dst.copy_from_slice(&self.keccak_out[0..N]);
+/// Returns `if_true` when `choice` is set and `if_false` otherwise, without a branch.
+fn select_value(if_false: &Value, if_true: &Value, choice: bool) -> Value {
+    let choice = Choice::from(choice as u8);
+    let mut selected = [0u8; VALUE_LEN];
+    for ((selected_byte, false_byte), true_byte) in selected.iter_mut().zip(if_false).zip(if_true) {
+        *selected_byte = u8::conditional_select(false_byte, true_byte, choice);
     }
+    selected
+}
 
-    #[inline]
-    fn hash_t16(&mut self, local_pos: u32, a: &Value, b: &Value) -> Value {
-        self.t16_buf[12..16].copy_from_slice(&local_pos.to_be_bytes());
-        self.t16_buf[16..32].copy_from_slice(a);
-        self.t16_buf[32..48].copy_from_slice(b);
-        trunc_16(&keccak256(self.t16_buf.as_slice()).0)
+/// The leaf and codeword of one layer of a `Selection`.
+#[derive(Clone, Copy)]
+struct Reveal {
+    leaf: u8,
+    codeword: Codeword,
+}
+
+/// The values that a signature reveals from one owner tree.
+#[derive(Default, Zeroize, ZeroizeOnDrop)]
+struct OwnerWitness {
+    guard: Value,
+    /// Siblings at depths 5 down to 0, the order of the signature.
+    siblings: [Value; OWNER_TREE_HEIGHT],
+}
+
+/// The values that a signature reveals from one bucket.
+#[derive(Default, Zeroize, ZeroizeOnDrop)]
+struct BucketWitness {
+    layers: [OwnerWitness; LAYER_COUNT],
+    /// Siblings in the initial owner tree, lowest level first.
+    initial_owner_siblings: [Value; INITIAL_OWNER_TREE_HEIGHT],
+}
+
+impl BucketWitness {
+    /// The values in the order in which a signature carries them.
+    fn values(&self) -> impl Iterator<Item = &Value> {
+        self.layers
+            .iter()
+            .rev()
+            .flat_map(|layer| std::iter::once(&layer.guard).chain(&layer.siblings))
+            .chain(&self.initial_owner_siblings)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_owner(
-    scratch: &mut OwnerScratch,
-    chain_id: u64,
-    bk: u16,
-    ell: u8,
-    owner: u8,
-    succ_roots: Option<&[Value; NUM_OWNERS]>,
-    witness_req: Option<(u8, u8)>,
-) -> (Value, Option<OwnerWitness>) {
-    let mut nodes = [[0u8; N]; NUM_LEAVES];
-    let mut guard_out = [0u8; N];
-    let mut sibs_out = [[0u8; N]; L];
-    let zero_succ = [0u8; N];
+/// Working memory for building owner trees on one thread. Wiped on drop.
+///
+/// A builder is kept in a `Box` and receives the guard secret seed there, so that a move of the
+/// builder copies a pointer and leaves no copy of the seed on the stack.
+#[derive(Zeroize, ZeroizeOnDrop)]
+struct OwnerTreeBuilder {
+    tree_hasher: TreeHasher,
+    guard_hasher: GuardSecretHasher,
+    /// The nodes of the depth that is being built. `nodes[0]` ends as the root.
+    nodes: [Value; LEAF_COUNT],
+    /// States 0, 1 and 2 of the guard chain of the current leaf.
+    guard_chain: [Value; GUARD_CHAIN_STEPS as usize + 1],
+    /// The revealed sibling before its node chain step.
+    sibling_before_step: Value,
+}
 
-    for pair_idx in 0..(NUM_LEAVES / 2) {
-        let pos = encode_bgs_sk_pos(bk, ell, owner, pair_idx as u8, chain_id);
-        scratch.k_buf[12..24].copy_from_slice(&pos);
-        scratch.keccak_out = keccak256(scratch.k_buf.as_slice()).0;
-        scratch.g0_pair[0].copy_from_slice(&scratch.keccak_out[0..N]);
-        scratch.g0_pair[1].copy_from_slice(&scratch.keccak_out[N..2 * N]);
+impl OwnerTreeBuilder {
+    fn new(public_seed: &PublicSeed, secrets: &KeySecrets) -> Box<Self> {
+        let mut builder = Box::new(Self {
+            tree_hasher: TreeHasher::new(public_seed),
+            guard_hasher: GuardSecretHasher::new(public_seed),
+            nodes: [[0u8; VALUE_LEN]; LEAF_COUNT],
+            guard_chain: [[0u8; VALUE_LEN]; GUARD_CHAIN_STEPS as usize + 1],
+            sibling_before_step: [0u8; VALUE_LEN],
+        });
+        builder.guard_hasher.load_seed(&secrets.guard_secret_seed);
+        builder
+    }
 
-        for offset in 0..2usize {
-            let leaf_idx = (2 * pair_idx + offset) as u8;
-            let pos1 = encode_local_pos_chain(bk, ell, owner, 0, leaf_idx, 1);
-            let pos2 = encode_local_pos_chain(bk, ell, owner, 0, leaf_idx, 2);
+    /// Builds owner tree `owner` of `layer` in `bucket` and writes its root to `root`.
+    ///
+    /// `next_layer_roots` holds the owner tree roots of the next layer and is `None` for the
+    /// last layer. With `reveal`, returns the values that a signature reveals for that leaf and
+    /// codeword.
+    fn build(
+        &mut self,
+        bucket: u16,
+        layer: u8,
+        owner: u8,
+        next_layer_roots: Option<&[Value; LEAF_COUNT]>,
+        reveal: Option<Reveal>,
+        root: &mut Value,
+    ) -> Option<OwnerWitness> {
+        let mut witness = reveal.map(|_| OwnerWitness::default());
 
-            scratch.s1_buf[12..16].copy_from_slice(&pos1.to_be_bytes());
-            scratch.s1_buf[16..32].copy_from_slice(&scratch.g0_pair[offset]);
-            scratch.keccak_out = keccak256(scratch.s1_buf.as_slice()).0;
-            scratch.g1.copy_from_slice(&scratch.keccak_out[0..N]);
+        for leaf_pair in 0..LEAF_COUNT as u8 / 2 {
+            let chain_starts = self
+                .guard_hasher
+                .guard_chain_starts(guard_secret_position(bucket, layer, owner, leaf_pair));
+            for (leaf, chain_start) in (2 * leaf_pair..).zip(chain_starts.chunks_exact(VALUE_LEN)) {
+                self.guard_chain[0].copy_from_slice(chain_start);
+                for step in 1..=GUARD_CHAIN_STEPS {
+                    self.guard_chain[step as usize] = self.guard_chain[step as usize - 1];
+                    self.tree_hasher.chain_step(
+                        guard_chain_position(bucket, layer, owner, leaf, step),
+                        &mut self.guard_chain[step as usize],
+                    );
+                }
 
-            scratch.s1_buf[12..16].copy_from_slice(&pos2.to_be_bytes());
-            scratch.s1_buf[16..32].copy_from_slice(&scratch.g1);
-            scratch.keccak_out = keccak256(scratch.s1_buf.as_slice()).0;
-            scratch.g2.copy_from_slice(&scratch.keccak_out[0..N]);
+                let next_root = match next_layer_roots {
+                    Some(roots) => &roots[leaf as usize],
+                    None => &[0u8; VALUE_LEN],
+                };
+                self.nodes[leaf as usize] = *self.tree_hasher.combine(
+                    owner_leaf_position(bucket, layer, owner, leaf),
+                    &self.guard_chain[GUARD_CHAIN_STEPS as usize],
+                    next_root,
+                );
 
-            let succ = match succ_roots {
-                Some(roots) => &roots[leaf_idx as usize],
-                None => &zero_succ,
-            };
-            let g2_copy = scratch.g2;
-            nodes[leaf_idx as usize] =
-                scratch.hash_t16(encode_pos_link(bk, ell, owner, leaf_idx), &g2_copy, succ);
-
-            if let Some((target_leaf, entry)) = witness_req {
-                if leaf_idx == target_leaf {
-                    let e6 = entry & 3;
-                    guard_out =
-                        ct_select_guard(&scratch.g0_pair[offset], &scratch.g1, &scratch.g2, 2 - e6);
-                    scratch.g0_pair[offset].zeroize();
-                    scratch.g1.zeroize();
-                    scratch.g2.zeroize();
+                if let (Some(witness), Some(reveal)) = (&mut witness, reveal) {
+                    if reveal.leaf == leaf {
+                        witness.guard = select_guard_state(
+                            &self.guard_chain,
+                            GUARD_CHAIN_STEPS - reveal.codeword.guard_steps(),
+                        );
+                    }
                 }
             }
         }
-    }
 
-    for d in (0..L).rev() {
-        let count = 1usize << (d + 1);
-        if d >= 1 {
-            let mut raw_sib = Zeroizing::new([0u8; N]);
-            if let Some((target_leaf, _)) = witness_req {
-                let sib_pos = ((target_leaf >> (5 - d)) ^ 1) as usize;
-                raw_sib.copy_from_slice(&nodes[sib_pos]);
-            }
+        for depth in (0..OWNER_TREE_HEIGHT).rev() {
+            let node_count = 2 << depth;
+            let revealed_sibling =
+                reveal.map(|reveal| (reveal.leaf as usize >> (OWNER_TREE_HEIGHT - 1 - depth)) ^ 1);
 
-            let depth_bit = 1u8 << (d + 1);
-            for (p, node) in nodes.iter_mut().enumerate().take(count) {
-                let node_id = depth_bit | (p as u8);
-                let prev = *node;
-                scratch.hash_s1_into(
-                    encode_local_pos_chain(bk, ell, owner, 1, node_id, 1),
-                    &prev,
-                    node,
-                );
-            }
-
-            if let Some((target_leaf, entry)) = witness_req {
-                let sib_pos = ((target_leaf >> (5 - d)) ^ 1) as usize;
-                let ed = (entry >> (7 - d)) & 1;
-                // When e_d == 1, the verifier advances the sibling by 1 step, so emit the raw node.
-                sibs_out[5 - d] = ct_select_value(&nodes[sib_pos], &raw_sib, ed.ct_eq(&1u8));
-            }
-        } else if let Some((target_leaf, _)) = witness_req {
-            let sib_pos = ((target_leaf >> 5) ^ 1) as usize;
-            sibs_out[5] = nodes[sib_pos];
-        }
-
-        let parent_count = count / 2;
-        let parent_bit = 1u8 << d;
-        for q in 0..parent_count {
-            let parent_1idx = parent_bit | (q as u8);
-            let left = nodes[2 * q];
-            let right = nodes[2 * q + 1];
-            nodes[q] = scratch.hash_t16(
-                encode_pos_owner_node(bk, ell, owner, parent_1idx),
-                &left,
-                &right,
-            );
-        }
-    }
-
-    let witness = witness_req.map(|_| OwnerWitness {
-        guard: guard_out,
-        sibs: sibs_out,
-    });
-    (nodes[0], witness)
-}
-
-fn combine_init_owners(
-    chain_seed: &ChainSeed,
-    bk: u16,
-    init_roots: &[Value; NUM_INIT_OWNERS],
-) -> (Value, [Value; 2]) {
-    let n0 = hash_t16(
-        chain_seed,
-        encode_pos_init_tree(bk, 2),
-        &init_roots[0],
-        &init_roots[1],
-    );
-    let n1 = hash_t16(
-        chain_seed,
-        encode_pos_init_tree(bk, 3),
-        &init_roots[2],
-        &init_roots[3],
-    );
-    let bucket_root = hash_t16(chain_seed, encode_pos_init_tree(bk, 1), &n0, &n1);
-    (bucket_root, [n0, n1])
-}
-
-/// Builds a single bucket root sequentially (intended to run inside an outer parallel loop over buckets).
-pub fn build_bucket_root_seq(
-    secrets: &LocalSecrets,
-    pub_seed: &PubSeed,
-    chain_seed: &ChainSeed,
-    chain_id: u64,
-    bk: u16,
-) -> Value {
-    let mut scratch = OwnerScratch::new(pub_seed, chain_seed, secrets.fts_sk_seed());
-
-    let mut next_roots = [[0u8; N]; NUM_OWNERS];
-    let mut cur_roots = [[0u8; N]; NUM_OWNERS];
-
-    for ell in (1..R_DAG).rev() {
-        let succ = if ell == R_DAG - 1 {
-            None
-        } else {
-            Some(&next_roots)
-        };
-        for (o, slot) in cur_roots.iter_mut().enumerate() {
-            let (root, _) = build_owner(&mut scratch, chain_id, bk, ell as u8, o as u8, succ, None);
-            *slot = root;
-        }
-        next_roots = cur_roots;
-    }
-
-    let mut init_roots = [[0u8; N]; NUM_INIT_OWNERS];
-    for (o, slot) in init_roots.iter_mut().enumerate() {
-        let (root, _) = build_owner(
-            &mut scratch,
-            chain_id,
-            bk,
-            0,
-            o as u8,
-            Some(&next_roots),
-            None,
-        );
-        *slot = root;
-    }
-
-    combine_init_owners(chain_seed, bk, &init_roots).0
-}
-
-/// Builds a single bucket root while parallelizing independent owners within each layer.
-pub fn build_bucket_root_par(
-    secrets: &LocalSecrets,
-    pub_seed: &PubSeed,
-    chain_seed: &ChainSeed,
-    chain_id: u64,
-    bk: u16,
-) -> Value {
-    let mut next_roots = [[0u8; N]; NUM_OWNERS];
-
-    for ell in (1..R_DAG).rev() {
-        let succ = if ell == R_DAG - 1 {
-            None
-        } else {
-            Some(&next_roots)
-        };
-        let layer_roots: Vec<Value> = (0..NUM_OWNERS)
-            .into_par_iter()
-            .map(|o| {
-                let mut scratch = OwnerScratch::new(pub_seed, chain_seed, secrets.fts_sk_seed());
-                build_owner(&mut scratch, chain_id, bk, ell as u8, o as u8, succ, None).0
-            })
-            .collect();
-        next_roots.copy_from_slice(&layer_roots);
-    }
-
-    let init_vec: Vec<Value> = (0..NUM_INIT_OWNERS)
-        .into_par_iter()
-        .map(|o| {
-            let mut scratch = OwnerScratch::new(pub_seed, chain_seed, secrets.fts_sk_seed());
-            build_owner(
-                &mut scratch,
-                chain_id,
-                bk,
-                0,
-                o as u8,
-                Some(&next_roots),
-                None,
-            )
-            .0
-        })
-        .collect();
-    let mut init_roots = [[0u8; N]; NUM_INIT_OWNERS];
-    init_roots.copy_from_slice(&init_vec);
-
-    combine_init_owners(chain_seed, bk, &init_roots).0
-}
-
-fn build_bucket_for_sign(
-    secrets: &LocalSecrets,
-    pub_seed: &PubSeed,
-    chain_seed: &ChainSeed,
-    chain_id: u64,
-    decoded: &DecodedBlock,
-) -> (Value, BucketWitness) {
-    let bk = decoded.bk;
-    let mut next_roots = [[0u8; N]; NUM_OWNERS];
-    let mut layers = [OwnerWitness {
-        guard: [0u8; N],
-        sibs: [[0u8; N]; L],
-    }; R_DAG];
-
-    for ell in (1..R_DAG).rev() {
-        let active_owner = decoded.idx[ell - 1];
-        let target_leaf = decoded.idx[ell];
-        let entry = CW_TABLE_BYTES[decoded.cw[ell] as usize];
-        let succ = if ell == R_DAG - 1 {
-            None
-        } else {
-            Some(&next_roots)
-        };
-
-        let results: Vec<(Value, Option<OwnerWitness>)> = (0..NUM_OWNERS)
-            .into_par_iter()
-            .map(|o| {
-                let mut scratch = OwnerScratch::new(pub_seed, chain_seed, secrets.fts_sk_seed());
-                let req = if o as u8 == active_owner {
-                    Some((target_leaf, entry))
-                } else {
-                    None
-                };
-                build_owner(&mut scratch, chain_id, bk, ell as u8, o as u8, succ, req)
-            })
-            .collect();
-
-        for (o, (root, witness)) in results.into_iter().enumerate() {
-            next_roots[o] = root;
-            if let Some(w) = witness {
-                layers[ell] = w;
-            }
-        }
-    }
-
-    let active_init_owner = decoded.init_o;
-    let target_leaf_0 = decoded.idx[0];
-    let entry_0 = CW_TABLE_BYTES[decoded.cw[0] as usize];
-
-    let init_results: Vec<(Value, Option<OwnerWitness>)> = (0..NUM_INIT_OWNERS)
-        .into_par_iter()
-        .map(|o| {
-            let mut scratch = OwnerScratch::new(pub_seed, chain_seed, secrets.fts_sk_seed());
-            let req = if o as u8 == active_init_owner {
-                Some((target_leaf_0, entry_0))
-            } else {
-                None
-            };
-            build_owner(
-                &mut scratch,
-                chain_id,
-                bk,
-                0,
-                o as u8,
-                Some(&next_roots),
-                req,
-            )
-        })
-        .collect();
-
-    let mut init_roots = [[0u8; N]; NUM_INIT_OWNERS];
-    for (o, (root, witness)) in init_results.into_iter().enumerate() {
-        init_roots[o] = root;
-        if let Some(w) = witness {
-            layers[0] = w;
-        }
-    }
-
-    let (bucket_root, init_nodes) = combine_init_owners(chain_seed, bk, &init_roots);
-    let init_sibs = [
-        init_roots[(active_init_owner ^ 1) as usize],
-        init_nodes[((active_init_owner >> 1) ^ 1) as usize],
-    ];
-
-    (bucket_root, BucketWitness { layers, init_sibs })
-}
-
-/// Builds all `1,024` bucket roots in parallel across available cores.
-pub fn build_all_bucket_roots(
-    secrets: &LocalSecrets,
-    ctx: &SigningContext,
-) -> Result<Box<[Value; NUM_BUCKETS]>, SignerError> {
-    let (pub_seed, chain_seed) = ctx.derived_seeds()?;
-    let vec_roots: Vec<Value> = (0..NUM_BUCKETS)
-        .into_par_iter()
-        .map(|bk| build_bucket_root_seq(secrets, &pub_seed, &chain_seed, ctx.chain_id, bk as u16))
-        .collect();
-    let boxed: Box<[Value; NUM_BUCKETS]> = vec_roots
-        .into_boxed_slice()
-        .try_into()
-        .expect("NUM_BUCKETS elements");
-    Ok(boxed)
-}
-
-/// Computes the 16-byte outer Merkle root over all `1,024` bucket roots (`subrole = 3`).
-pub fn compute_outer_root(chain_seed: &ChainSeed, bucket_roots: &[Value; NUM_BUCKETS]) -> Root {
-    let mut tree = vec![[0u8; N]; 2 * NUM_BUCKETS];
-    tree[NUM_BUCKETS..2 * NUM_BUCKETS].copy_from_slice(bucket_roots);
-    for p1idx in (1..NUM_BUCKETS).rev() {
-        tree[p1idx] = hash_t16(
-            chain_seed,
-            encode_pos_outer_tree(p1idx as u16),
-            &tree[2 * p1idx],
-            &tree[2 * p1idx + 1],
-        );
-    }
-    tree[1]
-}
-
-/// Computes both the 16-byte outer Merkle root and the `10` authentication siblings for bucket `bk`.
-pub fn outer_tree_root_and_path(
-    chain_seed: &ChainSeed,
-    bucket_roots: &[Value; NUM_BUCKETS],
-    bk: u16,
-) -> (Root, [Value; B]) {
-    debug_assert!((bk as usize) < NUM_BUCKETS);
-    let mut tree = vec![[0u8; N]; 2 * NUM_BUCKETS];
-    tree[NUM_BUCKETS..2 * NUM_BUCKETS].copy_from_slice(bucket_roots);
-    for p1idx in (1..NUM_BUCKETS).rev() {
-        tree[p1idx] = hash_t16(
-            chain_seed,
-            encode_pos_outer_tree(p1idx as u16),
-            &tree[2 * p1idx],
-            &tree[2 * p1idx + 1],
-        );
-    }
-
-    let mut sibs = [[0u8; N]; B];
-    let mut heap_idx = NUM_BUCKETS + (bk as usize);
-    for slot in &mut sibs {
-        *slot = tree[heap_idx ^ 1];
-        heap_idx >>= 1;
-    }
-    (tree[1], sibs)
-}
-
-/// Signs `digest` using precomputed `bucket_roots`, rebuilding only the selected bucket
-/// and running a full verifier self-check before returning the signature.
-pub fn sign_with_bucket_roots(
-    secrets: &LocalSecrets,
-    ctx: &SigningContext,
-    bucket_roots: &[Value; NUM_BUCKETS],
-    digest: &B256,
-) -> Result<Signature, SignerError> {
-    let (pub_seed, chain_seed) = ctx.derived_seeds()?;
-    let root = compute_outer_root(&chain_seed, bucket_roots);
-    let salt_r = derive_salt_r(&pub_seed, secrets.fts_sk_prf(), digest);
-    let m_prime = hash_message_compress(&pub_seed, &salt_r, &root, ctx.epoch, digest);
-    let (ctr, decoded) = search_counter(&pub_seed, &m_prime)?;
-
-    let (recomputed_bk_root, bk_witness) =
-        build_bucket_for_sign(secrets, &pub_seed, &chain_seed, ctx.chain_id, &decoded);
-
-    if !bool::from(recomputed_bk_root.ct_eq(&bucket_roots[decoded.bk as usize])) {
-        return Err(SignerError::BucketRootMismatch { bucket: decoded.bk });
-    }
-
-    let (root_check, bucket_sibs) = outer_tree_root_and_path(&chain_seed, bucket_roots, decoded.bk);
-    debug_assert_eq!(root, root_check);
-
-    let mut sig_bytes = [0u8; SIG_LEN];
-    sig_bytes[0..4].copy_from_slice(&ctr.to_be_bytes());
-    sig_bytes[4..20].copy_from_slice(&salt_r);
-
-    let mut cursor = 4 + N;
-    for ell in (0..R_DAG).rev() {
-        sig_bytes[cursor..cursor + N].copy_from_slice(&bk_witness.layers[ell].guard);
-        cursor += N;
-        for sib in &bk_witness.layers[ell].sibs {
-            sig_bytes[cursor..cursor + N].copy_from_slice(sib);
-            cursor += N;
-        }
-    }
-    for sib in &bk_witness.init_sibs {
-        sig_bytes[cursor..cursor + N].copy_from_slice(sib);
-        cursor += N;
-    }
-    for sib in &bucket_sibs {
-        sig_bytes[cursor..cursor + N].copy_from_slice(sib);
-        cursor += N;
-    }
-    debug_assert_eq!(cursor, SIG_LEN);
-
-    verify_signature_with_seeds(&pub_seed, &chain_seed, &root, ctx.epoch, digest, &sig_bytes)
-        .map_err(|_| SignerError::SelfCheckFailed)?;
-
-    Ok(Signature::from_bytes(sig_bytes))
-}
-
-/// Verifies a raw `1,332`-byte BGS-CC-127 signature against `(ctx, root, digest)`.
-pub fn verify_signature(
-    ctx: &SigningContext,
-    root: &Root,
-    digest: &B256,
-    signature: &[u8],
-) -> Result<(), SignerError> {
-    if signature.len() != SIG_LEN {
-        return Err(SignerError::invalid_sig_len(signature.len()));
-    }
-    let (pub_seed, chain_seed) = ctx.derived_seeds()?;
-    verify_signature_with_seeds(&pub_seed, &chain_seed, root, ctx.epoch, digest, signature)
-}
-
-/// Low-level verifier accepting pre-derived `(pub_seed, chain_seed)`.
-pub fn verify_signature_with_seeds(
-    pub_seed: &PubSeed,
-    chain_seed: &ChainSeed,
-    root: &Root,
-    epoch: u32,
-    digest: &B256,
-    signature: &[u8],
-) -> Result<(), SignerError> {
-    if signature.len() != SIG_LEN {
-        return Err(SignerError::invalid_sig_len(signature.len()));
-    }
-    if epoch == 0 {
-        return Err(SignerError::InvalidEpoch);
-    }
-
-    let ctr = u32::from_be_bytes([signature[0], signature[1], signature[2], signature[3]]);
-    let mut salt_r = [0u8; N];
-    salt_r.copy_from_slice(&signature[4..4 + N]);
-
-    let m_prime = hash_message_compress(pub_seed, &salt_r, root, epoch, digest);
-    let enc_hash = hash_encoder_block(pub_seed, &m_prime, ctr);
-    let decoded = decode_encoder_output(&enc_hash).ok_or(SignerError::InvalidSignature)?;
-
-    let mut cursor = 4 + N;
-    let read_val = |buf: &[u8], cur: &mut usize| -> Value {
-        let mut out = [0u8; N];
-        out.copy_from_slice(&buf[*cur..*cur + N]);
-        *cur += N;
-        out
-    };
-
-    let mut next_root = [0u8; N];
-    for ell in (0..R_DAG).rev() {
-        let o = if ell == 0 {
-            decoded.init_o
-        } else {
-            decoded.idx[ell - 1]
-        };
-        let leaf = decoded.idx[ell];
-        let entry = CW_TABLE_BYTES[decoded.cw[ell] as usize];
-        let e6 = entry & 3;
-
-        let mut g = read_val(signature, &mut cursor);
-        for step in (3 - e6)..=2 {
-            g = hash_s1(
-                chain_seed,
-                encode_local_pos_chain(decoded.bk, ell as u8, o, 0, leaf, step),
-                &g,
-            );
-        }
-
-        let mut node = hash_t16(
-            chain_seed,
-            encode_pos_link(decoded.bk, ell as u8, o, leaf),
-            &g,
-            &next_root,
-        );
-
-        let mut pos_idx = leaf;
-        for d in (0..L).rev() {
-            let mut sib = read_val(signature, &mut cursor);
-            if d >= 1 {
-                let depth_bit = 1u8 << (d + 1);
-                node = hash_s1(
-                    chain_seed,
-                    encode_local_pos_chain(decoded.bk, ell as u8, o, 1, depth_bit | pos_idx, 1),
-                    &node,
-                );
-                let ed = (entry >> (7 - d)) & 1;
-                if ed == 1 {
-                    sib = hash_s1(
-                        chain_seed,
-                        encode_local_pos_chain(
-                            decoded.bk,
-                            ell as u8,
-                            o,
-                            1,
-                            depth_bit | (pos_idx ^ 1),
-                            1,
-                        ),
-                        &sib,
+            // Depth 0 has no node chain.
+            if depth >= 1 {
+                if let Some(sibling) = revealed_sibling {
+                    self.sibling_before_step = self.nodes[sibling];
+                }
+                for index in 0..node_count {
+                    self.tree_hasher.chain_step(
+                        node_chain_position(bucket, layer, owner, (node_count + index) as u8),
+                        &mut self.nodes[index],
                     );
                 }
             }
 
-            let parent = pos_idx >> 1;
-            let p1idx = (1u8 << d) | parent;
-            let comb_pos = encode_pos_owner_node(decoded.bk, ell as u8, o, p1idx);
-            node = if (pos_idx & 1) == 0 {
-                hash_t16(chain_seed, comb_pos, &node, &sib)
-            } else {
-                hash_t16(chain_seed, comb_pos, &sib, &node)
-            };
-            pos_idx = parent;
+            if let (Some(witness), Some(reveal), Some(sibling)) =
+                (&mut witness, reveal, revealed_sibling)
+            {
+                // When the codeword makes the verifier perform the sibling's node chain step,
+                // the signature carries the sibling as it was before that step.
+                witness.siblings[OWNER_TREE_HEIGHT - 1 - depth] = match depth {
+                    0 => self.nodes[sibling],
+                    _ => select_value(
+                        &self.nodes[sibling],
+                        &self.sibling_before_step,
+                        reveal.codeword.sibling_step(depth),
+                    ),
+                };
+            }
+
+            for parent_index in 0..node_count / 2 {
+                self.nodes[parent_index] = *self.tree_hasher.combine(
+                    owner_node_position(
+                        bucket,
+                        layer,
+                        owner,
+                        (node_count / 2 + parent_index) as u8,
+                    ),
+                    &self.nodes[2 * parent_index],
+                    &self.nodes[2 * parent_index + 1],
+                );
+            }
         }
-        next_root = node;
+
+        *root = self.nodes[0];
+        witness
+    }
+}
+
+/// Builds all owner trees of `layer` in parallel and writes their roots to `roots`. Returns the
+/// revealed values of the owner tree that `selection` passes through.
+fn build_layer(
+    secrets: &KeySecrets,
+    public_seed: &PublicSeed,
+    bucket: u16,
+    layer: usize,
+    next_layer_roots: Option<&[Value; LEAF_COUNT]>,
+    selection: Option<&Selection>,
+    roots: &mut [Value],
+) -> Option<OwnerWitness> {
+    roots
+        .par_iter_mut()
+        .enumerate()
+        .map_init(
+            || OwnerTreeBuilder::new(public_seed, secrets),
+            |builder, (owner, root)| {
+                let reveal = selection
+                    .filter(|selection| selection.owner(layer) as usize == owner)
+                    .map(|selection| Reveal {
+                        leaf: selection.leaves[layer],
+                        codeword: selection.codewords[layer],
+                    });
+                builder.build(
+                    bucket,
+                    layer as u8,
+                    owner as u8,
+                    next_layer_roots,
+                    reveal,
+                    root,
+                )
+            },
+        )
+        .reduce(|| None, Option::or)
+}
+
+/// Builds `bucket`. Returns its root and, when `selection` is given, the values that the
+/// signature for `selection` reveals from the bucket.
+fn build_bucket(
+    secrets: &KeySecrets,
+    public_seed: &PublicSeed,
+    bucket: u16,
+    selection: Option<&Selection>,
+) -> (Value, Option<BucketWitness>) {
+    let mut witness = selection.map(|_| BucketWitness::default());
+
+    // Each layer hashes the roots of the next layer, so the last layer is built first.
+    let mut next_layer_roots = Zeroizing::new([[0u8; VALUE_LEN]; LEAF_COUNT]);
+    let mut layer_roots = Zeroizing::new([[0u8; VALUE_LEN]; LEAF_COUNT]);
+    for layer in (1..LAYER_COUNT).rev() {
+        let layer_witness = build_layer(
+            secrets,
+            public_seed,
+            bucket,
+            layer,
+            (layer + 1 < LAYER_COUNT).then_some(&*next_layer_roots),
+            selection,
+            layer_roots.as_mut_slice(),
+        );
+        if let (Some(witness), Some(layer_witness)) = (&mut witness, layer_witness) {
+            witness.layers[layer] = layer_witness;
+        }
+        std::mem::swap(&mut next_layer_roots, &mut layer_roots);
     }
 
-    let mut node = next_root;
-    let mut pos_idx = decoded.init_o;
-    for h in 0..U {
-        let sib = read_val(signature, &mut cursor);
-        let parent = pos_idx >> 1;
-        let p1idx = (1u8 << (1 - h)) | parent;
-        let comb_pos = encode_pos_init_tree(decoded.bk, p1idx);
-        node = if (pos_idx & 1) == 0 {
-            hash_t16(chain_seed, comb_pos, &node, &sib)
-        } else {
-            hash_t16(chain_seed, comb_pos, &sib, &node)
-        };
-        pos_idx = parent;
+    let mut initial_roots = Zeroizing::new([[0u8; VALUE_LEN]; INITIAL_OWNER_COUNT]);
+    let layer_witness = build_layer(
+        secrets,
+        public_seed,
+        bucket,
+        0,
+        Some(&*next_layer_roots),
+        selection,
+        initial_roots.as_mut_slice(),
+    );
+
+    // The initial owner tree: nodes 2 and 3 are the parents of the 4 roots, node 1 is the
+    // bucket root.
+    let mut hasher = TreeHasher::new(public_seed);
+    let mut parents = Zeroizing::new([[0u8; VALUE_LEN]; 2]);
+    for (index, parent) in parents.iter_mut().enumerate() {
+        *parent = *hasher.combine(
+            initial_owner_node_position(bucket, 2 + index as u8),
+            &initial_roots[2 * index],
+            &initial_roots[2 * index + 1],
+        );
+    }
+    let bucket_root = *hasher.combine(
+        initial_owner_node_position(bucket, 1),
+        &parents[0],
+        &parents[1],
+    );
+
+    if let (Some(witness), Some(selection)) = (&mut witness, selection) {
+        if let Some(layer_witness) = layer_witness {
+            witness.layers[0] = layer_witness;
+        }
+        let owner = selection.initial_owner as usize;
+        witness.initial_owner_siblings = [initial_roots[owner ^ 1], parents[(owner >> 1) ^ 1]];
+    }
+    (bucket_root, witness)
+}
+
+/// Builds the roots of all buckets of a key. This is the whole cost of key generation.
+pub(crate) fn build_all_bucket_roots(
+    secrets: &KeySecrets,
+    public_seed: &PublicSeed,
+) -> Box<[Value; BUCKET_COUNT]> {
+    let roots: Vec<Value> = (0..BUCKET_COUNT as u16)
+        .into_par_iter()
+        .map(|bucket| build_bucket(secrets, public_seed, bucket, None).0)
+        .collect();
+    roots
+        .into_boxed_slice()
+        .try_into()
+        .expect("one root for each bucket")
+}
+
+/// Returns the nodes of the bucket tree by heap index: node 1 is the root of the key, and node
+/// `BUCKET_COUNT + bucket` is the root of `bucket`. Node 0 is unused.
+fn bucket_tree(public_seed: &PublicSeed, bucket_roots: &[Value; BUCKET_COUNT]) -> Vec<Value> {
+    let mut hasher = TreeHasher::new(public_seed);
+    let mut nodes = vec![[0u8; VALUE_LEN]; 2 * BUCKET_COUNT];
+    nodes[BUCKET_COUNT..].copy_from_slice(bucket_roots);
+    for parent in (1..BUCKET_COUNT).rev() {
+        nodes[parent] = *hasher.combine(
+            bucket_node_position(parent as u16),
+            &nodes[2 * parent],
+            &nodes[2 * parent + 1],
+        );
+    }
+    nodes
+}
+
+pub(crate) fn bucket_tree_root(
+    public_seed: &PublicSeed,
+    bucket_roots: &[Value; BUCKET_COUNT],
+) -> Root {
+    bucket_tree(public_seed, bucket_roots)[1]
+}
+
+/// Signs `digest`. Rebuilds only the selected bucket and verifies the signature before
+/// returning it.
+pub(crate) fn sign(
+    secrets: &KeySecrets,
+    context: &SigningContext,
+    bucket_roots: &[Value; BUCKET_COUNT],
+    digest: &B256,
+) -> Result<Signature, SignerError> {
+    let public_seed = context.public_seed();
+    let bucket_tree = bucket_tree(&public_seed, bucket_roots);
+    let root = bucket_tree[1];
+
+    let salt = message_salt(&public_seed, &secrets.salt_secret_key, &root, digest);
+    let compressed_message = compress_message(&public_seed, &salt, &root, context.epoch(), digest);
+    let (counter, selection) = search_counter(&public_seed, &compressed_message)?;
+
+    let (bucket_root, witness) =
+        build_bucket(secrets, &public_seed, selection.bucket, Some(&selection));
+    let witness = witness.expect("a selection was given");
+    // A mismatch means that `secrets` do not belong to `bucket_roots` or that the rebuild was
+    // corrupted. A signature made from such values would not verify and would still reveal
+    // tree values.
+    if !bool::from(bucket_root.ct_eq(&bucket_roots[selection.bucket as usize])) {
+        return Err(SignerError::BucketRootMismatch {
+            bucket: selection.bucket,
+        });
     }
 
-    let mut bk_idx = decoded.bk;
-    for h in 0..B {
-        let sib = read_val(signature, &mut cursor);
-        let parent = bk_idx >> 1;
-        let p1idx = (1u16 << (9 - h)) | parent;
-        let comb_pos = encode_pos_outer_tree(p1idx);
-        node = if (bk_idx & 1) == 0 {
-            hash_t16(chain_seed, comb_pos, &node, &sib)
-        } else {
-            hash_t16(chain_seed, comb_pos, &sib, &node)
-        };
-        bk_idx = parent;
+    let bucket_leaf = BUCKET_COUNT + selection.bucket as usize;
+    let values = std::iter::once(&salt)
+        .chain(witness.values())
+        .chain((0..BUCKET_TREE_HEIGHT).map(|height| &bucket_tree[(bucket_leaf >> height) ^ 1]));
+
+    // The bytes stay in wiped memory until the signature has verified.
+    let mut bytes = Zeroizing::new([0u8; SIGNATURE_LEN]);
+    bytes[..4].copy_from_slice(&counter.to_be_bytes());
+    for (field, value) in bytes[4..].chunks_exact_mut(VALUE_LEN).zip(values) {
+        field.copy_from_slice(value);
     }
-    debug_assert_eq!(cursor, SIG_LEN);
+
+    verify(&public_seed, &root, context.epoch(), digest, &bytes)
+        .map_err(|_| SignerError::SelfCheckFailed)?;
+    Ok(Signature::from_bytes(*bytes))
+}
+
+/// Verifies a BGS-CC-127 signature of `digest` under the key (`context`, `root`).
+pub fn verify_signature(
+    context: &SigningContext,
+    root: &Root,
+    digest: &B256,
+    signature: &[u8],
+) -> Result<(), SignerError> {
+    let signature = signature
+        .try_into()
+        .map_err(|_| SignerError::invalid_signature_length(signature.len()))?;
+    verify(
+        &context.public_seed(),
+        root,
+        context.epoch(),
+        digest,
+        signature,
+    )
+}
+
+/// Returns the parent of `node` and its `sibling`. `node` is the right child when its index at
+/// its level is odd.
+fn combine_with_sibling<'a>(
+    hasher: &'a mut TreeHasher,
+    position: u32,
+    node_index: usize,
+    node: &Value,
+    sibling: &Value,
+) -> &'a Value {
+    match node_index & 1 {
+        0 => hasher.combine(position, node, sibling),
+        _ => hasher.combine(position, sibling, node),
+    }
+}
+
+/// Computes the root of the selected bucket from the values that a signature reveals for it.
+/// `next_value` returns those values in signature order.
+fn bucket_root_from_revealed_values<'a>(
+    hasher: &mut TreeHasher,
+    selection: &Selection,
+    mut next_value: impl FnMut() -> &'a Value,
+) -> Value {
+    let bucket = selection.bucket;
+
+    // The root of the owner tree in the layer below; zero below the last layer.
+    let mut node = [0u8; VALUE_LEN];
+    for layer in (0..LAYER_COUNT).rev() {
+        let owner = selection.owner(layer);
+        let leaf = selection.leaves[layer];
+        let codeword = selection.codewords[layer];
+        let layer = layer as u8;
+
+        let mut guard = *next_value();
+        for step in GUARD_CHAIN_STEPS - codeword.guard_steps() + 1..=GUARD_CHAIN_STEPS {
+            hasher.chain_step(
+                guard_chain_position(bucket, layer, owner, leaf, step),
+                &mut guard,
+            );
+        }
+        node = *hasher.combine(
+            owner_leaf_position(bucket, layer, owner, leaf),
+            &guard,
+            &node,
+        );
+
+        let mut index = leaf as usize;
+        for depth in (0..OWNER_TREE_HEIGHT).rev() {
+            let mut sibling = *next_value();
+            if depth >= 1 {
+                let node_count = 2 << depth;
+                hasher.chain_step(
+                    node_chain_position(bucket, layer, owner, (node_count + index) as u8),
+                    &mut node,
+                );
+                if codeword.sibling_step(depth) {
+                    hasher.chain_step(
+                        node_chain_position(bucket, layer, owner, (node_count + (index ^ 1)) as u8),
+                        &mut sibling,
+                    );
+                }
+            }
+            let parent = (1 << depth) + (index >> 1);
+            let position = owner_node_position(bucket, layer, owner, parent as u8);
+            node = *combine_with_sibling(hasher, position, index, &node, &sibling);
+            index >>= 1;
+        }
+    }
+
+    let mut index = selection.initial_owner as usize;
+    for height in 0..INITIAL_OWNER_TREE_HEIGHT {
+        let parent = (INITIAL_OWNER_COUNT >> (height + 1)) + (index >> 1);
+        let position = initial_owner_node_position(bucket, parent as u8);
+        node = *combine_with_sibling(hasher, position, index, &node, next_value());
+        index >>= 1;
+    }
+    node
+}
+
+fn verify(
+    public_seed: &PublicSeed,
+    root: &Root,
+    epoch: u32,
+    digest: &B256,
+    signature: &[u8; SIGNATURE_LEN],
+) -> Result<(), SignerError> {
+    let counter = u32::from_be_bytes(signature[..4].try_into().expect("4 bytes"));
+    let mut values = signature[4..].chunks_exact(VALUE_LEN);
+    let mut next_value = || -> &Value {
+        let value = values
+            .next()
+            .expect("the signature has a value for each read");
+        value.try_into().expect("chunks have the length of a value")
+    };
+
+    let salt = next_value();
+    let compressed_message = compress_message(public_seed, salt, root, epoch, digest);
+    let encoder_word = EncoderHasher::new(public_seed, &compressed_message).encoder_word(counter);
+    let selection = decode_selection(&encoder_word).ok_or(SignerError::InvalidSignature)?;
+
+    let mut hasher = TreeHasher::new(public_seed);
+    let mut node = bucket_root_from_revealed_values(&mut hasher, &selection, &mut next_value);
+    let mut index = selection.bucket as usize;
+    for height in 0..BUCKET_TREE_HEIGHT {
+        let parent = (BUCKET_COUNT >> (height + 1)) + (index >> 1);
+        let position = bucket_node_position(parent as u16);
+        node = *combine_with_sibling(&mut hasher, position, index, &node, next_value());
+        index >>= 1;
+    }
 
     if bool::from(node.ct_eq(root)) {
         Ok(())
     } else {
         Err(SignerError::InvalidSignature)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::{keccak256, Address};
+
+    use super::*;
+    use crate::context::MasterSeed;
+
+    #[test]
+    fn decode_selection_reads_each_field_and_rejects_at_both_bounds() {
+        let leaves = [1, 2, 3, 4, 5, 6, 7, 8, 9, 63];
+        let encoder_word = |rejection_field: u32, codeword_integer: u64| -> [u8; 32] {
+            let field = |value: u64, lowest_bit: usize| U256::from(value) << lowest_bit;
+            let mut word = field(rejection_field as u64, 224)
+                | field(1023, 214)
+                | field(3, 212)
+                | field(codeword_integer, 105);
+            for (layer, &leaf) in leaves.iter().enumerate() {
+                word |= field(leaf as u64, 206 - 6 * layer);
+            }
+            word.to_be_bytes()
+        };
+
+        assert!(decode_selection(&encoder_word(REJECTION_THRESHOLD, 0)).is_none());
+        assert!(decode_selection(&encoder_word(0, CODEWORD_SPACE)).is_none());
+
+        let selection =
+            decode_selection(&encoder_word(REJECTION_THRESHOLD - 1, CODEWORD_SPACE - 1))
+                .expect("both fields are below their bounds");
+        assert_eq!(selection.bucket, 1023);
+        assert_eq!(selection.initial_owner, 3);
+        assert_eq!(selection.leaves, leaves);
+        assert_eq!(selection.codewords, [CODEWORD_TABLE[24]; LAYER_COUNT]);
+        assert_eq!(selection.owner(0), 3);
+        assert_eq!(selection.owner(9), 9);
+
+        // The lowest base-25 digit belongs to layer 0.
+        let selection = decode_selection(&encoder_word(0, 7)).unwrap();
+        assert_eq!(selection.codewords[0], CODEWORD_TABLE[7]);
+        assert_eq!(selection.codewords[1], CODEWORD_TABLE[0]);
+    }
+
+    #[test]
+    fn search_counter_returns_the_lowest_accepted_counter() {
+        let public_seed = [0x9au8; 11];
+        let compressed_message = keccak256(b"counter search").0;
+        let (counter, selection) = search_counter(&public_seed, &compressed_message).unwrap();
+
+        let mut hasher = EncoderHasher::new(&public_seed, &compressed_message);
+        for lower in 0..counter {
+            assert!(decode_selection(&hasher.encoder_word(lower)).is_none());
+        }
+        assert_eq!(
+            decode_selection(&hasher.encoder_word(counter)),
+            Some(selection)
+        );
+    }
+
+    #[test]
+    fn select_functions_return_the_selected_value() {
+        let states = [[0x10u8; VALUE_LEN], [0x20; VALUE_LEN], [0x30; VALUE_LEN]];
+        for (index, state) in states.iter().enumerate() {
+            assert_eq!(&select_guard_state(&states, index as u8), state);
+        }
+        assert_eq!(select_value(&states[0], &states[1], false), states[0]);
+        assert_eq!(select_value(&states[0], &states[1], true), states[1]);
+    }
+
+    #[test]
+    fn a_bucket_has_the_same_root_with_and_without_a_selection() {
+        let context = SigningContext::new(
+            U256::from(1),
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
+            Address::repeat_byte(0x33),
+            1,
+        )
+        .unwrap();
+        let secrets = MasterSeed::from_bytes([0x5a; 32]).derive_key_secrets(&context);
+        let public_seed = context.public_seed();
+        let selection = Selection {
+            bucket: 1023,
+            initial_owner: 2,
+            leaves: [0, 63, 31, 32, 1, 62, 17, 46, 5, 58],
+            codewords: std::array::from_fn(|layer| CODEWORD_TABLE[(7 * layer) % CODEWORD_COUNT]),
+        };
+
+        let (root, witness) = build_bucket(&secrets, &public_seed, 1023, None);
+        assert!(witness.is_none());
+        let (root_with_selection, witness) =
+            build_bucket(&secrets, &public_seed, 1023, Some(&selection));
+        assert_eq!(root, root_with_selection);
+
+        // The verifier's computation leads from the revealed values back to the bucket root.
+        let witness = witness.unwrap();
+        let mut values = witness.values();
+        let recomputed = bucket_root_from_revealed_values(
+            &mut TreeHasher::new(&public_seed),
+            &selection,
+            || values.next().unwrap(),
+        );
+        assert_eq!(recomputed, root);
+        assert!(values.next().is_none());
     }
 }

@@ -83,6 +83,21 @@ contract PQGuardEndToEndTest is SafeTestBase {
             vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[0].addr, h0));
             _execSafeTx(safe15, address(target), 0, bumpData, Enum.Operation.Call, badSigs);
 
+            // Bytes between the part that Safe reads and the post-quantum signatures are ignored
+            guard15.verifySignatures(
+                h0, bytes.concat(_signEcdsa(wallets[0], h0), _signEcdsa(wallets[1], h0), hex"00112233445566", pq0, pq1)
+            );
+
+            // A v == 0 payload must not reach into a post-quantum signature. wallets[0] has code
+            // here and signs with v == 0, so only wallets[1] needs a post-quantum signature.
+            vm.etch(wallets[0].addr, hex"00");
+            bytes memory contractAndEcdsa =
+                bytes.concat(_signContractHeader(wallets[0].addr, 130), _signEcdsa(wallets[1], h0));
+            guard15.verifySignatures(h0, bytes.concat(contractAndEcdsa, abi.encode(uint256(0)), pq1));
+            vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureLength.selector, 1494, 1495));
+            guard15.verifySignatures(h0, bytes.concat(contractAndEcdsa, abi.encode(uint256(1)), pq1));
+            vm.etch(wallets[0].addr, "");
+
             // Valid 2-signer PQ transaction succeeds
             bytes memory sigs0 = bytes.concat(_signEcdsa(wallets[0], h0), _signEcdsa(wallets[1], h0), pq0, pq1);
             assertTrue(_execSafeTx(safe15, address(target), 0, bumpData, Enum.Operation.Call, sigs0));

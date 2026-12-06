@@ -1,62 +1,58 @@
-use std::fmt;
+use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::Write;
+use std::path::Path;
 
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, B256, U256};
 use subtle::ConstantTimeEq;
 
-use crate::bgs::{build_all_bucket_roots, compute_outer_root, sign_with_bucket_roots};
-use crate::context::{LocalSecrets, MasterSeed, SigningContext};
+use crate::bgs::{bucket_tree_root, build_all_bucket_roots, sign};
+use crate::context::{KeySecrets, MasterSeed, SigningContext};
 use crate::error::SignerError;
-use crate::params::{Root, Signature, Value, N, NUM_BUCKETS, PROFILE_ID};
+use crate::params::{Root, Signature, Value, BUCKET_COUNT, VALUE_LEN};
 
-const CACHE_MAGIC: &[u8; 8] = b"PQGBC001";
-const CACHE_HEADER_LEN: usize = 84;
-const CACHE_PAYLOAD_LEN: usize = NUM_BUCKETS * N;
-pub const CACHE_FILE_LEN: usize = CACHE_HEADER_LEN + CACHE_PAYLOAD_LEN;
-const MAX_TMP_ATTEMPTS: usize = 64;
+const MAGIC: &[u8; 8] = b"PQGBC001";
+/// `MAGIC || chain_id (32) || safe (20) || guard (20) || signer (20) || epoch (4)`, integers
+/// big-endian.
+const HEADER_LEN: usize = MAGIC.len() + 32 + 3 * Address::len_bytes() + 4;
+const FILE_LEN: usize = HEADER_LEN + BUCKET_COUNT * VALUE_LEN;
 
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Public self-authenticating cache holding the `1,024` 16-byte bucket roots for one `SigningContext`.
+/// The 1,024 bucket roots of one key, which let the signer rebuild one bucket for each signature
+/// in place of the whole key.
 ///
-/// The cache contains no secret material and verifies against a 16-byte root in `1,023` hashes (`< 1` ms).
+/// The roots are not secret, but the signer trusts them: it signs under the root that they hash
+/// to, and it compares only the bucket that a signature selects with the master seed. `verify`
+/// checks the roots against a root that the caller supplies. Keep the file where only the owner
+/// of the key can write. A signature made under a root other than the key's own root does not
+/// verify, and it still reveals as many secret values as one more signature of the key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BucketCache {
-    pub context: SigningContext,
-    pub bucket_roots: Box<[Value; NUM_BUCKETS]>,
+    context: SigningContext,
+    bucket_roots: Box<[Value; BUCKET_COUNT]>,
 }
 
 impl BucketCache {
-    pub fn build(secrets: &LocalSecrets, context: SigningContext) -> Result<Self, SignerError> {
-        context.validate()?;
-        let bucket_roots = build_all_bucket_roots(secrets, &context)?;
-        Ok(Self {
+    fn build(secrets: &KeySecrets, context: SigningContext) -> Self {
+        Self {
             context,
-            bucket_roots,
-        })
+            bucket_roots: build_all_bucket_roots(secrets, &context.public_seed()),
+        }
     }
 
-    pub fn build_from_master(
-        master_seed: &MasterSeed,
-        context: SigningContext,
-    ) -> Result<Self, SignerError> {
-        let secrets = master_seed.derive_local_secrets(&context)?;
-        Self::build(&secrets, context)
+    pub fn context(&self) -> &SigningContext {
+        &self.context
     }
 
-    pub fn compute_root(&self) -> Result<Root, SignerError> {
-        let chain_seed = self.context.chain_seed()?;
-        Ok(compute_outer_root(&chain_seed, &self.bucket_roots))
+    /// The root of the key, computed from the bucket roots.
+    pub fn root(&self) -> Root {
+        bucket_tree_root(&self.context.public_seed(), &self.bucket_roots)
     }
 
-    /// Recomputes the outer Merkle root (`1,023` hashes) and checks constant-time equality with `expected_root`.
-    pub fn verify(&self, expected_root: &Root) -> Result<Root, SignerError> {
-        let actual = self.compute_root()?;
+    /// Fails unless the bucket roots hash to `expected_root`.
+    pub fn verify(&self, expected_root: &Root) -> Result<(), SignerError> {
+        let actual = self.root();
         if bool::from(actual.ct_eq(expected_root)) {
-            Ok(actual)
+            Ok(())
         } else {
             Err(SignerError::RootMismatch {
                 expected: *expected_root,
@@ -65,241 +61,232 @@ impl BucketCache {
         }
     }
 
-    pub fn to_bytes(&self) -> Result<Vec<u8>, SignerError> {
-        self.context.validate()?;
-        let mut out = Vec::with_capacity(CACHE_FILE_LEN);
-        out.extend_from_slice(CACHE_MAGIC);
-        out.push(PROFILE_ID);
-        out.extend_from_slice(&[0u8; 3]);
-        out.extend_from_slice(&self.context.chain_id.to_be_bytes());
-        out.extend_from_slice(self.context.safe.as_slice());
-        out.extend_from_slice(self.context.guard.as_slice());
-        out.extend_from_slice(self.context.signer.as_slice());
-        out.extend_from_slice(&self.context.epoch.to_be_bytes());
-        debug_assert_eq!(out.len(), CACHE_HEADER_LEN);
-
-        for root in self.bucket_roots.iter() {
-            out.extend_from_slice(root);
-        }
-        debug_assert_eq!(out.len(), CACHE_FILE_LEN);
-        Ok(out)
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(FILE_LEN);
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&self.context.chain_id().to_be_bytes::<32>());
+        bytes.extend_from_slice(self.context.safe().as_slice());
+        bytes.extend_from_slice(self.context.guard().as_slice());
+        bytes.extend_from_slice(self.context.signer().as_slice());
+        bytes.extend_from_slice(&self.context.epoch().to_be_bytes());
+        bytes.extend(self.bucket_roots.iter().flatten());
+        bytes
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SignerError> {
-        if bytes.len() != CACHE_FILE_LEN {
+    fn from_bytes(bytes: &[u8]) -> Result<Self, SignerError> {
+        if bytes.len() != FILE_LEN {
             return Err(SignerError::InvalidCache(format!(
-                "expected {CACHE_FILE_LEN} bytes, got {}",
+                "expected {FILE_LEN} bytes, got {}",
                 bytes.len()
             )));
         }
-        if &bytes[0..8] != CACHE_MAGIC {
+        let (header, roots) = bytes.split_at(HEADER_LEN);
+        let (magic, header) = header.split_at(MAGIC.len());
+        if magic != MAGIC {
             return Err(SignerError::InvalidCache(
                 "unrecognized magic header".into(),
             ));
         }
-        if bytes[8] != PROFILE_ID {
-            return Err(SignerError::InvalidCache(format!(
-                "unsupported profile_id 0x{:02x}",
-                bytes[8]
-            )));
-        }
-        if bytes[9..12] != [0u8; 3] {
-            return Err(SignerError::InvalidCache(
-                "non-zero reserved header bytes".into(),
-            ));
-        }
+        let (chain_id, header) = header.split_at(32);
+        let (safe, header) = header.split_at(Address::len_bytes());
+        let (guard, header) = header.split_at(Address::len_bytes());
+        let (signer, epoch) = header.split_at(Address::len_bytes());
+        let context = SigningContext::new(
+            U256::from_be_slice(chain_id),
+            Address::from_slice(safe),
+            Address::from_slice(guard),
+            Address::from_slice(signer),
+            u32::from_be_bytes(
+                epoch
+                    .try_into()
+                    .expect("the rest of the header is the epoch"),
+            ),
+        )?;
 
-        let chain_id = u64::from_be_bytes(bytes[12..20].try_into().expect("8 bytes"));
-        let safe = Address::from_slice(&bytes[20..40]);
-        let guard = Address::from_slice(&bytes[40..60]);
-        let signer = Address::from_slice(&bytes[60..80]);
-        let epoch = u32::from_be_bytes(bytes[80..84].try_into().expect("4 bytes"));
-        let context = SigningContext::new(chain_id, safe, guard, signer, epoch)?;
-
-        let mut bucket_roots = Box::new([[0u8; N]; NUM_BUCKETS]);
-        let payload = &bytes[CACHE_HEADER_LEN..];
-        for (i, chunk) in payload.chunks_exact(N).enumerate() {
-            bucket_roots[i].copy_from_slice(chunk);
+        let mut bucket_roots = Box::new([[0u8; VALUE_LEN]; BUCKET_COUNT]);
+        for (bucket_root, chunk) in bucket_roots.iter_mut().zip(roots.chunks_exact(VALUE_LEN)) {
+            bucket_root.copy_from_slice(chunk);
         }
-
         Ok(Self {
             context,
             bucket_roots,
         })
     }
 
-    /// Writes the cache file atomically via a same-directory temp file, `sync_all`, and rename.
-    pub fn save_atomic(&self, path: &Path) -> Result<(), SignerError> {
-        let data = self.to_bytes()?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
+    pub fn load(path: &Path) -> Result<Self, SignerError> {
+        Self::from_bytes(&fs::read(path)?)
+    }
 
-        let (tmp_path, mut file) = create_unique_temp_file(path)?;
-        let write_result = file.write_all(&data).and_then(|()| file.sync_all());
-        drop(file);
-
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err.into());
-        }
-
-        if let Err(err) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err.into());
-        }
-
+    /// Writes the file through a temporary file next to `path` and a rename, so an interrupted
+    /// write leaves either the old file or the new one. The directory of `path` must exist.
+    fn save(&self, path: &Path) -> Result<(), SignerError> {
+        let mut temporary = OsString::from(path);
+        temporary.push(".tmp");
+        let mut file = File::create(&temporary)?;
+        file.write_all(&self.to_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
         Ok(())
     }
-
-    pub fn load(path: &Path) -> Result<Self, SignerError> {
-        let bytes = fs::read(path)?;
-        Self::from_bytes(&bytes)
-    }
 }
 
-fn create_unique_temp_file(path: &Path) -> io::Result<(PathBuf, File)> {
-    for _ in 0..MAX_TMP_ATTEMPTS {
-        let tmp_path = temp_sibling_path(path);
-        match File::create_new(&tmp_path) {
-            Ok(file) => return Ok((tmp_path, file)),
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(io::Error::new(
-        ErrorKind::AlreadyExists,
-        "exhausted temporary file attempts for cache write",
-    ))
-}
-
-fn temp_sibling_path(path: &Path) -> PathBuf {
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("pqguard_cache");
-    let tmp_name = format!(".{file_name}.tmp.{pid}.{seq}");
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-        _ => PathBuf::from(tmp_name),
-    }
-}
-
-/// Synchronized signing handle holding epoch-scoped secrets and a verified `BucketCache`.
+/// The secrets of one key together with its bucket cache: everything that signing needs.
 pub struct SyncedSigner {
-    context: SigningContext,
-    secrets: LocalSecrets,
+    secrets: Box<KeySecrets>,
     cache: BucketCache,
-    root: Root,
 }
 
 impl SyncedSigner {
-    /// Synchronizes a signer with an on-chain `(onchain_root, context.epoch)` pair.
+    /// Prepares to sign with the key whose root is `expected_root`.
     ///
-    /// When `cache_path` holds a cache matching `context` and `onchain_root`, synchronization
-    /// verifies the outer Merkle tree (`1,023` hashes, `< 1` ms) without rebuilding any bucket.
-    /// A mismatched `master_seed` is caught safely inside `sign()` when the selected bucket fails
-    /// to match its authenticated root. If the cache is missing or stale, all `1,024` buckets are
-    /// rebuilt, checked against `onchain_root`, and saved atomically only on match.
+    /// A cache file at `cache_path` is used when it belongs to `context` and hashes to
+    /// `expected_root`. Otherwise the key is rebuilt from `master_seed`, checked against
+    /// `expected_root`, and saved to `cache_path`. A cache file is not checked against
+    /// `master_seed` here; `sign` detects a seed that does not belong to the cache.
     pub fn sync(
         master_seed: &MasterSeed,
         context: SigningContext,
-        onchain_root: Root,
+        expected_root: Root,
         cache_path: Option<&Path>,
     ) -> Result<Self, SignerError> {
-        context.validate()?;
-        let secrets = master_seed.derive_local_secrets(&context)?;
-
-        if let Some(path) = cache_path {
-            if let Ok(cache) = BucketCache::load(path) {
-                if cache.context == context && cache.verify(&onchain_root).is_ok() {
-                    return Ok(Self {
-                        context,
-                        secrets,
-                        cache,
-                        root: onchain_root,
-                    });
-                }
+        let secrets = master_seed.derive_key_secrets(&context);
+        if let Some(cache) = cache_path.and_then(|path| BucketCache::load(path).ok()) {
+            if cache.context == context && cache.verify(&expected_root).is_ok() {
+                return Ok(Self { secrets, cache });
             }
         }
-
-        let cache = BucketCache::build(&secrets, context)?;
-        let root = cache.verify(&onchain_root)?;
-        if let Some(path) = cache_path {
-            cache.save_atomic(path)?;
-        }
-
-        Ok(Self {
-            context,
-            secrets,
-            cache,
-            root,
-        })
+        let cache = BucketCache::build(&secrets, context);
+        cache.verify(&expected_root)?;
+        Self::with_saved_cache(secrets, cache, cache_path)
     }
 
-    /// Builds a fresh `1,024`-bucket cache from `master_seed` without trusting any existing file,
-    /// optionally saving the built cache atomically to `cache_path`.
+    /// Builds the key from `master_seed` without reading a cache file, and saves the cache to
+    /// `cache_path`.
     pub fn build(
         master_seed: &MasterSeed,
         context: SigningContext,
         cache_path: Option<&Path>,
     ) -> Result<Self, SignerError> {
-        context.validate()?;
-        let secrets = master_seed.derive_local_secrets(&context)?;
-        let cache = BucketCache::build(&secrets, context)?;
-        let root = cache.compute_root()?;
-        if let Some(path) = cache_path {
-            cache.save_atomic(path)?;
-        }
+        let secrets = master_seed.derive_key_secrets(&context);
+        let cache = BucketCache::build(&secrets, context);
+        Self::with_saved_cache(secrets, cache, cache_path)
+    }
 
-        Ok(Self {
-            context,
-            secrets,
-            cache,
-            root,
-        })
+    fn with_saved_cache(
+        secrets: Box<KeySecrets>,
+        cache: BucketCache,
+        cache_path: Option<&Path>,
+    ) -> Result<Self, SignerError> {
+        if let Some(path) = cache_path {
+            cache.save(path)?;
+        }
+        Ok(Self { secrets, cache })
     }
 
     pub fn sign(&self, digest: &B256) -> Result<Signature, SignerError> {
-        sign_with_bucket_roots(
+        sign(
             &self.secrets,
-            &self.context,
+            &self.cache.context,
             &self.cache.bucket_roots,
             digest,
         )
     }
 
     pub fn root(&self) -> Root {
-        self.root
-    }
-
-    pub fn context(&self) -> SigningContext {
-        self.context
-    }
-
-    pub fn cache(&self) -> &BucketCache {
-        &self.cache
+        self.cache.root()
     }
 }
 
-impl fmt::Debug for SyncedSigner {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SyncedSigner")
-            .field("context", &self.context)
-            .field("root", &format!("0x{}", hex::encode(self.root)))
-            .finish_non_exhaustive()
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub fn sync_signer(
-    master_seed: &MasterSeed,
-    context: SigningContext,
-    onchain_root: Root,
-    cache_path: Option<&Path>,
-) -> Result<SyncedSigner, SignerError> {
-    SyncedSigner::sync(master_seed, context, onchain_root, cache_path)
+    fn sample_cache() -> BucketCache {
+        let context = SigningContext::new(
+            U256::MAX - U256::from(5),
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
+            Address::repeat_byte(0x33),
+            0x0102_0304,
+        )
+        .unwrap();
+        let mut bucket_roots = Box::new([[0u8; VALUE_LEN]; BUCKET_COUNT]);
+        for (bucket, bucket_root) in bucket_roots.iter_mut().enumerate() {
+            bucket_root[..2].copy_from_slice(&(bucket as u16).to_be_bytes());
+        }
+        BucketCache {
+            context,
+            bucket_roots,
+        }
+    }
+
+    #[test]
+    fn serialization_round_trips_and_rejects_malformed_files() {
+        let cache = sample_cache();
+        let bytes = cache.to_bytes();
+        assert_eq!(bytes.len(), FILE_LEN);
+        assert_eq!(BucketCache::from_bytes(&bytes).unwrap(), cache);
+
+        let mut wrong_magic = bytes.clone();
+        wrong_magic[0] ^= 0xff;
+        let mut epoch_zero = bytes.clone();
+        epoch_zero[HEADER_LEN - 4..HEADER_LEN].fill(0);
+        for malformed in [
+            &wrong_magic[..],
+            &bytes[..FILE_LEN - 1],
+            &[bytes.as_slice(), &[0]].concat(),
+        ] {
+            assert!(matches!(
+                BucketCache::from_bytes(malformed),
+                Err(SignerError::InvalidCache(_))
+            ));
+        }
+        assert!(matches!(
+            BucketCache::from_bytes(&epoch_zero),
+            Err(SignerError::InvalidEpoch)
+        ));
+    }
+
+    #[test]
+    fn verify_accepts_only_the_root_of_the_bucket_roots() {
+        let cache = sample_cache();
+        let root = cache.root();
+        cache.verify(&root).unwrap();
+
+        let mut other_root = root;
+        other_root[0] ^= 1;
+        assert!(matches!(
+            cache.verify(&other_root),
+            Err(SignerError::RootMismatch { .. })
+        ));
+
+        let mut changed = cache.clone();
+        changed.bucket_roots[512][7] ^= 0x80;
+        assert!(matches!(
+            changed.verify(&root),
+            Err(SignerError::RootMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn save_replaces_the_file_and_a_leftover_temporary_file() {
+        let directory = std::env::temp_dir().join(format!("pqguard_save_{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("bucket.cache");
+        fs::write(&path, b"old content").unwrap();
+        fs::write(directory.join("bucket.cache.tmp"), b"leftover").unwrap();
+
+        let cache = sample_cache();
+        cache.save(&path).unwrap();
+        assert_eq!(BucketCache::load(&path).unwrap(), cache);
+        assert!(!directory.join("bucket.cache.tmp").exists());
+
+        // The directory of the cache file is not created.
+        assert!(cache
+            .save(&directory.join("missing").join("bucket.cache"))
+            .is_err());
+        assert!(!directory.join("missing").exists());
+
+        fs::remove_dir_all(&directory).unwrap();
+    }
 }

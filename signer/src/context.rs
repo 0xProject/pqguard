@@ -4,173 +4,159 @@ use alloy_primitives::{keccak256, Address, U256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::SignerError;
-use crate::hash::{TAG_CHAIN_SEED, TAG_K_MASTER};
-use crate::params::{ChainSeed, PubSeed, MAX_CHAIN_ID_EXCLUSIVE, PROFILE_ID};
+use crate::hash::keccak256_into;
+use crate::params::{PublicSeed, PUBLIC_SEED_LEN};
 
-const PUB_SEED_DOMAIN_STR: &[u8] = b"PQGuard.v1.pub_seed";
-const LOCAL_SEED_DOMAIN_STR: &[u8] = b"PQGuard.v1.local_seed";
+const PUBLIC_SEED_DOMAIN: &[u8] = b"PQGuard.v1.public_seed";
+const GUARD_SECRET_SEED_DOMAIN: &[u8] = b"PQGuard.v1.guard_secret_seed";
+const SALT_SECRET_KEY_DOMAIN: &[u8] = b"PQGuard.v1.salt_secret_key";
 
-const SUBKEY_FTS_SK_SEED: u8 = 0x02;
-const SUBKEY_FTS_SK_PRF: u8 = 0x03;
+/// Length of `abi.encode(bytes32, uint256, address, address, address, uint256)`.
+const ENCODED_CONTEXT_LEN: usize = 6 * 32;
 
-/// Public signing domain binding a PQGuard root to a specific Safe, guard, owner, chain, and epoch.
+/// Identifies one key: the key that `signer` uses in `epoch` for `safe` under `guard`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SigningContext {
-    /// The guard's immutable `keyChainId()`, including after a network changes its chain ID.
-    pub chain_id: u64,
-    pub safe: Address,
-    pub guard: Address,
-    pub signer: Address,
-    pub epoch: u32,
+    chain_id: U256,
+    safe: Address,
+    guard: Address,
+    signer: Address,
+    epoch: u32,
 }
 
 impl SigningContext {
+    /// `chain_id` is the guard's `keyChainId()`, which stays the same if the network changes its
+    /// chain ID. `epoch` is the epoch that the guard stores with the signer's root. The guard
+    /// stores no root with epoch 0, so epoch 0 is rejected.
     pub fn new(
-        chain_id: u64,
+        chain_id: U256,
         safe: Address,
         guard: Address,
         signer: Address,
         epoch: u32,
     ) -> Result<Self, SignerError> {
-        let ctx = Self {
+        if epoch == 0 {
+            return Err(SignerError::InvalidEpoch);
+        }
+        Ok(Self {
             chain_id,
             safe,
             guard,
             signer,
             epoch,
-        };
-        ctx.validate()?;
-        Ok(ctx)
+        })
     }
 
-    pub fn validate(&self) -> Result<(), SignerError> {
-        if self.chain_id >= MAX_CHAIN_ID_EXCLUSIVE {
-            return Err(SignerError::InvalidChainId(self.chain_id));
-        }
-        if self.epoch == 0 {
-            return Err(SignerError::InvalidEpoch);
-        }
-        Ok(())
+    pub fn chain_id(&self) -> U256 {
+        self.chain_id
     }
 
-    /// Derives the 11-byte `pub_seed` matching Solidity's
-    /// `abi.encode(PUB_SEED_DOMAIN, uint256(chain_id), safe, guard, signer, uint256(epoch))`.
-    pub fn pub_seed(&self) -> Result<PubSeed, SignerError> {
-        self.validate()?;
-        Ok(self.pub_seed_unchecked())
+    pub fn safe(&self) -> Address {
+        self.safe
     }
 
-    /// Derives the 11-byte `chain_seed` via BGS-CC-127 Layout `CS` (tag `0x0E`).
-    pub fn chain_seed(&self) -> Result<ChainSeed, SignerError> {
-        let (_, chain_seed) = self.derived_seeds()?;
-        Ok(chain_seed)
+    pub fn guard(&self) -> Address {
+        self.guard
     }
 
-    /// Derives both `(pub_seed, chain_seed)` in one call.
-    pub fn derived_seeds(&self) -> Result<(PubSeed, ChainSeed), SignerError> {
-        self.validate()?;
-        let pub_seed = self.pub_seed_unchecked();
-        let chain_seed = derive_chain_seed(&pub_seed, self.chain_id);
-        Ok((pub_seed, chain_seed))
+    pub fn signer(&self) -> Address {
+        self.signer
     }
 
-    fn pub_seed_unchecked(&self) -> PubSeed {
-        let domain = keccak256(PUB_SEED_DOMAIN_STR);
-        let mut buf = [0u8; 192];
-        buf[0..32].copy_from_slice(domain.as_slice());
-        buf[32..64].copy_from_slice(&U256::from(self.chain_id).to_be_bytes::<32>());
-        buf[76..96].copy_from_slice(self.safe.as_slice());
-        buf[108..128].copy_from_slice(self.guard.as_slice());
-        buf[140..160].copy_from_slice(self.signer.as_slice());
-        buf[160..192].copy_from_slice(&U256::from(self.epoch).to_be_bytes::<32>());
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
 
-        let h = keccak256(buf);
-        let mut out = [0u8; 11];
-        out.copy_from_slice(&h[0..11]);
-        out
+    /// `abi.encode(keccak256(domain), chain_id, safe, guard, signer, epoch)`. With
+    /// `PUBLIC_SEED_DOMAIN` this is the hash input of `derivePublicSeed` in
+    /// `src/BgsCc127Verifier.sol`.
+    fn abi_encode(&self, domain: &[u8]) -> [u8; ENCODED_CONTEXT_LEN] {
+        let mut encoded = [0u8; ENCODED_CONTEXT_LEN];
+        encoded[..32].copy_from_slice(keccak256(domain).as_slice());
+        encoded[32..64].copy_from_slice(&self.chain_id.to_be_bytes::<32>());
+        encoded[76..96].copy_from_slice(self.safe.as_slice());
+        encoded[108..128].copy_from_slice(self.guard.as_slice());
+        encoded[140..160].copy_from_slice(self.signer.as_slice());
+        encoded[188..].copy_from_slice(&self.epoch.to_be_bytes());
+        encoded
+    }
+
+    /// The seed that enters every hash of this key.
+    pub(crate) fn public_seed(&self) -> PublicSeed {
+        keccak256(self.abi_encode(PUBLIC_SEED_DOMAIN))[..PUBLIC_SEED_LEN]
+            .try_into()
+            .expect("a hash is longer than the public seed")
     }
 }
 
-pub fn derive_chain_seed(pub_seed: &PubSeed, chain_id: u64) -> ChainSeed {
-    let mut word0 = [0u8; 32];
-    word0[0] = TAG_CHAIN_SEED;
-    word0[1..12].copy_from_slice(pub_seed);
-    word0[24..32].copy_from_slice(&chain_id.to_be_bytes());
+/// The 32-byte secret from which every key of one person is derived. Wiped on drop.
+///
+/// The seed is on the heap, so a move of a `MasterSeed` copies a pointer and leaves no copy of
+/// the seed on the stack.
+pub struct MasterSeed(Box<[u8; 32]>);
 
-    let h = keccak256(word0);
-    let mut out = [0u8; 11];
-    out.copy_from_slice(&h[0..11]);
-    out
+impl Zeroize for MasterSeed {
+    fn zeroize(&mut self) {
+        self.0.as_mut_slice().zeroize();
+    }
 }
 
-/// 32-byte master secret seed (`sk_master`). Zeroized automatically on drop.
-#[derive(Zeroize, ZeroizeOnDrop)]
-pub struct MasterSeed([u8; 32]);
+impl Drop for MasterSeed {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for MasterSeed {}
 
 impl MasterSeed {
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
+        Self(Box::new(bytes))
     }
 
-    /// Parses a 32-byte hex string (with or without `0x` prefix) without retaining unzeroized copies.
+    /// Parses 64 hex digits with an optional `0x` prefix. Surrounding whitespace is ignored.
     pub fn from_hex(hex_str: &str) -> Result<Self, SignerError> {
         let trimmed = hex_str.trim();
-        let stripped = trimmed
+        let digits = trimmed
             .strip_prefix("0x")
             .or_else(|| trimmed.strip_prefix("0X"))
             .unwrap_or(trimmed);
-        let mut seed = Self([0u8; 32]);
-        hex::decode_to_slice(stripped, &mut seed.0).map_err(|e| SignerError::InvalidHex {
-            field: "master_seed",
-            message: e.to_string(),
+        let mut seed = Self(Box::new([0u8; 32]));
+        hex::decode_to_slice(digits, seed.0.as_mut_slice()).map_err(|e| {
+            SignerError::InvalidHex {
+                field: "master_seed",
+                message: e.to_string(),
+            }
         })?;
         Ok(seed)
     }
 
-    pub fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
+    /// Writes `keccak256(context.abi_encode(domain) || master_seed)` to `secret`.
+    fn derive_secret(&self, domain: &[u8], context: &SigningContext, secret: &mut [u8; 32]) {
+        let mut preimage = Zeroizing::new([0u8; ENCODED_CONTEXT_LEN + 32]);
+        preimage[..ENCODED_CONTEXT_LEN].copy_from_slice(&context.abi_encode(domain));
+        preimage[ENCODED_CONTEXT_LEN..].copy_from_slice(self.0.as_slice());
+        keccak256_into(preimage.as_slice(), secret);
     }
 
-    /// Derives epoch-scoped `LocalSecrets` (`fts_sk_seed`, `fts_sk_prf`) for `ctx`.
-    pub fn derive_local_secrets(&self, ctx: &SigningContext) -> Result<LocalSecrets, SignerError> {
-        ctx.validate()?;
-
-        let domain = keccak256(LOCAL_SEED_DOMAIN_STR);
-        let mut preimage = Zeroizing::new([0u8; 224]);
-        preimage[0..32].copy_from_slice(domain.as_slice());
-        preimage[32..64].copy_from_slice(&U256::from(ctx.chain_id).to_be_bytes::<32>());
-        preimage[76..96].copy_from_slice(ctx.safe.as_slice());
-        preimage[108..128].copy_from_slice(ctx.guard.as_slice());
-        preimage[140..160].copy_from_slice(ctx.signer.as_slice());
-        preimage[160..192].copy_from_slice(&U256::from(ctx.epoch).to_be_bytes::<32>());
-        preimage[192..224].copy_from_slice(&self.0);
-
-        // Pass slices rather than dereferencing arrays by value so secret preimages are not copied
-        // into unzeroized stack temporaries.
-        let local_seed = Zeroizing::new(keccak256(preimage.as_slice()).0);
-        drop(preimage);
-
-        let mut k_master = Zeroizing::new([0u8; 64]);
-        k_master[0] = TAG_K_MASTER;
-        k_master[12] = PROFILE_ID;
-        k_master[14..22].copy_from_slice(&ctx.chain_id.to_be_bytes());
-        k_master[32..64].copy_from_slice(&*local_seed);
-
-        let mut secrets = LocalSecrets {
-            fts_sk_seed: [0u8; 32],
-            fts_sk_prf: [0u8; 32],
-        };
-        let mut out = Zeroizing::new([0u8; 32]);
-
-        k_master[13] = SUBKEY_FTS_SK_SEED;
-        *out = keccak256(k_master.as_slice()).0;
-        secrets.fts_sk_seed.copy_from_slice(&*out);
-
-        k_master[13] = SUBKEY_FTS_SK_PRF;
-        *out = keccak256(k_master.as_slice()).0;
-        secrets.fts_sk_prf.copy_from_slice(&*out);
-
-        Ok(secrets)
+    /// The secrets are written to the heap allocation in which they are returned, for the
+    /// reason given at `MasterSeed`.
+    pub(crate) fn derive_key_secrets(&self, context: &SigningContext) -> Box<KeySecrets> {
+        let mut secrets = Box::new(KeySecrets {
+            guard_secret_seed: [0u8; 32],
+            salt_secret_key: [0u8; 32],
+        });
+        self.derive_secret(
+            GUARD_SECRET_SEED_DOMAIN,
+            context,
+            &mut secrets.guard_secret_seed,
+        );
+        self.derive_secret(
+            SALT_SECRET_KEY_DOMAIN,
+            context,
+            &mut secrets.salt_secret_key,
+        );
+        secrets
     }
 }
 
@@ -180,25 +166,98 @@ impl fmt::Debug for MasterSeed {
     }
 }
 
-/// Per-context derived BGS-CC-127 secret keys. Zeroized automatically on drop.
+/// The secrets of one key. Wiped on drop.
 #[derive(Zeroize, ZeroizeOnDrop)]
-pub struct LocalSecrets {
-    fts_sk_seed: [u8; 32],
-    fts_sk_prf: [u8; 32],
+pub(crate) struct KeySecrets {
+    /// Seed of the guard chain starts (see `GuardSecretHasher`).
+    pub(crate) guard_secret_seed: [u8; 32],
+    /// Key of the signature salt (see `message_salt`).
+    pub(crate) salt_secret_key: [u8; 32],
 }
 
-impl LocalSecrets {
-    pub fn fts_sk_seed(&self) -> &[u8; 32] {
-        &self.fts_sk_seed
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::address;
+
+    use super::*;
+
+    fn context(epoch: u32) -> SigningContext {
+        SigningContext::new(
+            U256::from(31337),
+            address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            address!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            address!("cccccccccccccccccccccccccccccccccccccccc"),
+            epoch,
+        )
+        .unwrap()
     }
 
-    pub fn fts_sk_prf(&self) -> &[u8; 32] {
-        &self.fts_sk_prf
+    /// The context encoding, assembled without `abi_encode`.
+    fn encode_independently(domain: &[u8], epoch: u8) -> Vec<u8> {
+        let mut encoded = keccak256(domain).to_vec();
+        encoded.extend([0u8; 30]);
+        encoded.extend(31337u16.to_be_bytes());
+        for byte in [0xaa, 0xbb, 0xcc] {
+            encoded.extend([0u8; 12]);
+            encoded.extend([byte; 20]);
+        }
+        encoded.extend([0u8; 31]);
+        encoded.push(epoch);
+        encoded
     }
-}
 
-impl fmt::Debug for LocalSecrets {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("LocalSecrets([REDACTED])")
+    #[test]
+    fn epoch_zero_is_rejected_and_every_chain_id_is_accepted() {
+        let zero = Address::ZERO;
+        assert!(matches!(
+            SigningContext::new(U256::from(1), zero, zero, zero, 0),
+            Err(SignerError::InvalidEpoch)
+        ));
+        assert!(SigningContext::new(U256::MAX, zero, zero, zero, u32::MAX).is_ok());
+    }
+
+    #[test]
+    fn public_seed_and_secrets_hash_the_documented_inputs() {
+        let context = context(7);
+        assert_eq!(
+            context.public_seed(),
+            keccak256(encode_independently(b"PQGuard.v1.public_seed", 7))[..PUBLIC_SEED_LEN]
+        );
+
+        let master_seed = [0x42u8; 32];
+        let secrets = MasterSeed::from_bytes(master_seed).derive_key_secrets(&context);
+        let mut preimage = encode_independently(b"PQGuard.v1.guard_secret_seed", 7);
+        preimage.extend(master_seed);
+        assert_eq!(secrets.guard_secret_seed, keccak256(&preimage).0);
+        let mut preimage = encode_independently(b"PQGuard.v1.salt_secret_key", 7);
+        preimage.extend(master_seed);
+        assert_eq!(secrets.salt_secret_key, keccak256(&preimage).0);
+    }
+
+    #[test]
+    fn each_epoch_has_its_own_seed_and_secrets() {
+        let master = MasterSeed::from_bytes([0x42u8; 32]);
+        let (first, second) = (context(7), context(8));
+        assert_ne!(first.public_seed(), second.public_seed());
+        let (first, second) = (
+            master.derive_key_secrets(&first),
+            master.derive_key_secrets(&second),
+        );
+        assert_ne!(first.guard_secret_seed, second.guard_secret_seed);
+        assert_ne!(first.salt_secret_key, second.salt_secret_key);
+    }
+
+    #[test]
+    fn secrets_are_wiped_and_hidden_from_debug_output() {
+        let hex_seed = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut master = MasterSeed::from_hex(hex_seed).unwrap();
+        assert!(!format!("{master:?}").contains("01234567"));
+
+        let mut secrets = master.derive_key_secrets(&context(1));
+        master.zeroize();
+        assert_eq!(*master.0, [0u8; 32]);
+        secrets.zeroize();
+        assert_eq!(secrets.guard_secret_seed, [0u8; 32]);
+        assert_eq!(secrets.salt_secret_key, [0u8; 32]);
     }
 }

@@ -7,11 +7,6 @@ import {Enum} from "@safe/libraries/Enum.sol";
 /// @notice Unstructured storage slot number inside a Safe proxy.
 type StorageSlot is uint256;
 
-/// @notice Safe v1.3.0 and v1.4.1 signature check interface taking `(dataHash, data, signatures)`.
-interface ISafeLegacy {
-    function checkSignatures(bytes32 dataHash, bytes memory data, bytes memory signatures) external view;
-}
-
 /// @notice Proxy accessor implemented directly by SafeProxy fallback bytecode (v1.1.1 through v1.5.0).
 interface ISafeProxy {
     function masterCopy() external view returns (address);
@@ -125,14 +120,5 @@ library SafeLib {
 
     function masterCopy(ISafe safe) internal view returns (address) {
         return ISafeProxy(address(safe)).masterCopy();
-    }
-}
-
-/// @notice Minimal pure-Solidity contract whose creation code hash pins compilation to London EVM.
-/// @dev Compiling for Shanghai or newer substitutes `PUSH0` (0x5f) for `PUSH1 0x00`, changing the
-///      creation code hash and failing the Guard constructor check.
-contract EvmVersionDummy {
-    function dummy() external pure returns (uint256) {
-        return 0;
     }
 }

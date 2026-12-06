@@ -60,6 +60,18 @@ contract CallTarget {
     }
 }
 
+/// @notice Delegate call target for `simulate`: returns `data` or reverts with it, as raw bytes.
+contract RawOutcome {
+    function give(bytes calldata data, bool fail) external pure {
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            calldatacopy(ptr, data.offset, data.length)
+            if fail { revert(ptr, data.length) }
+            return(ptr, data.length)
+        }
+    }
+}
+
 interface ISignMessageLib {
     function signMessage(bytes calldata _data) external;
 }
