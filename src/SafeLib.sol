@@ -112,8 +112,7 @@ library SafeLib {
     }
 
     function readAddressSlot(ISafe safe, StorageSlot slot) internal view returns (address) {
-        // The EVM uses the low 160 bits as the call target even if a migration left higher bits set.
-        return address(uint160(abi.decode(safe.getStorageAt(StorageSlot.unwrap(slot), 1), (uint256))));
+        return abi.decode(safe.getStorageAt(StorageSlot.unwrap(slot), 1), (address));
     }
 
     function getGuard(ISafe safe) internal view returns (address) {

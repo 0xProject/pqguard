@@ -8,11 +8,15 @@ import {ISafeLegacy, SafeLib} from "./SafeLib.sol";
 
 /// @notice Read-only verification entry point exposed by PQGuard to its paired fallback handler.
 interface IPQGuardVerifier {
+    function verifySignatures(bytes32 digest, bytes calldata signatures) external view;
+}
+
+/// @notice Extended verifier interface for Safe v1.3.0 guards that can permanently disable themselves.
+interface IPQGuardOnePointThree is IPQGuardVerifier {
     error GuardDisabled();
 
-    /// @notice True if this guard has permanently stopped enforcing signatures.
+    /// @notice True if this guard permanently disabled itself due to misconfiguration or removal.
     function disabled() external view returns (bool);
-    function verifySignatures(bytes32 digest, bytes calldata signatures) external view;
 }
 
 /// @title PQFallbackHandlerBase
@@ -35,8 +39,9 @@ interface IPQGuardVerifier {
 ///                 ├─ sig.length == 0 ─► require safe.signedMessages(messageHash) ≠ 0
 ///                 └─ sig.length ≠ 0  ─► safe.checkSignatures(...) + guard.verifySignatures(...)
 ///
-/// Empty signatures use the Safe's existing on-chain message approvals. A permanently disabled
-/// guard cannot vouch for a message, even if the Safe still has its paired handler installed.
+/// Empty signatures support Safe's on-chain `SignMessageLib.signMessage` workflow. Because
+/// `safe.signedMessages` is written only through `execTransaction` (which passes `PQGuard`), empty
+/// signatures remain post-quantum protected while keeping standard Safe UI signing intact.
 abstract contract PQFallbackHandlerBase is TokenCallbackHandler, ISignatureValidator {
     using SafeLib for ISafe;
 
@@ -92,12 +97,15 @@ abstract contract PQFallbackHandlerBase is TokenCallbackHandler, ISignatureValid
         return EIP1271_MAGIC_VALUE;
     }
 
+    /// @dev No-op for Safe v1.4.1 and v1.5.0 guards, which can never enter a disabled state.
+    function _requireGuardEnabled() internal view virtual {}
+
     function _validateMessageSignature(bytes32 messageHash, bytes memory messageData, bytes calldata signature)
         internal
         view
     {
+        _requireGuardEnabled();
         if (signature.length == 0) {
-            if (guard.disabled()) revert IPQGuardVerifier.GuardDisabled();
             if (safe.signedMessages(messageHash) == 0) {
                 revert HashNotApproved(messageHash);
             }
@@ -114,7 +122,7 @@ abstract contract PQFallbackHandlerBase is TokenCallbackHandler, ISignatureValid
 }
 
 /// @title PQFallbackHandlerLegacy
-/// @notice Post-quantum ERC-1271 fallback handler for Safe v1.3.0 and v1.4.1.
+/// @notice Post-quantum ERC-1271 fallback handler for Safe v1.4.1 (and base for Safe v1.3.0).
 /// @dev Exposes both `isValidSignature(bytes32,bytes)` (0x1626ba7e) and the legacy
 ///      `isValidSignature(bytes,bytes)` overload (0x20c13b0b) used by Safe v1.3.0 and v1.4.1.
 contract PQFallbackHandlerLegacy is PQFallbackHandlerBase {
@@ -144,6 +152,19 @@ contract PQFallbackHandlerLegacy is PQFallbackHandlerBase {
             revert FallbackHandlerIsOwner();
         }
         ISafeLegacy(address(safe)).checkSignatures(messageHash, messageData, signature);
+    }
+}
+
+/// @title PQFallbackHandlerOnePointThree
+/// @notice Post-quantum ERC-1271 fallback handler for Safe v1.3.0.
+/// @dev Rejects both empty and signed message checks if the paired Safe v1.3.0 guard is disabled.
+contract PQFallbackHandlerOnePointThree is PQFallbackHandlerLegacy {
+    constructor(ISafe safe_, IPQGuardOnePointThree guard_) PQFallbackHandlerLegacy(safe_, guard_) {}
+
+    function _requireGuardEnabled() internal view override {
+        if (IPQGuardOnePointThree(address(guard)).disabled()) {
+            revert IPQGuardOnePointThree.GuardDisabled();
+        }
     }
 }
 

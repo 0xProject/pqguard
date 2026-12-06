@@ -9,8 +9,8 @@ import {ISafe} from "@safe/interfaces/ISafe.sol";
 import {ISignatureValidator} from "@safe/interfaces/ISignatureValidator.sol";
 import {Enum} from "@safe/libraries/Enum.sol";
 import {PQGuardBase, PQGuardOnePointFive, PQGuardOnePointFourPointOne, PQGuardOnePointThree} from "../src/PQGuard.sol";
-import {IPQGuardVerifier} from "../src/PQFallbackHandler.sol";
-import {SafeLib} from "../src/SafeLib.sol";
+import {IPQGuardOnePointThree} from "../src/PQFallbackHandler.sol";
+import {SafeLib, StorageSlot} from "../src/SafeLib.sol";
 import {
     AlwaysValidErc1271,
     CallTarget,
@@ -104,14 +104,53 @@ contract PQGuardTest is SafeTestBase {
         (bytes memory init, address predicted) = _v13Deployment(wallet, SAFE_SINGLETON_FACTORY, bytes32(0));
         _execTwoOwnerCall(wallet, wallets, address(wallet), abi.encodeCall(wallet.setGuard, (predicted)));
 
+        vm.expectEmit(true, true, true, true, predicted);
+        emit PQGuardOnePointThree.Uninstalled();
         PQGuardOnePointThree guard = PQGuardOnePointThree(_deployViaFactory(SAFE_SINGLETON_FACTORY, bytes32(0), init));
         assertTrue(guard.disabled());
+        assertEq(guard.fallbackHandler(), address(0));
+
         vm.prank(address(wallet));
-        vm.expectRevert(IPQGuardVerifier.GuardDisabled.selector);
+        assertFalse(guard.supportsInterface(type(ITransactionGuard).interfaceId));
+
+        vm.prank(address(wallet));
+        vm.expectRevert(IPQGuardOnePointThree.GuardDisabled.selector);
         guard.setRoot(wallets[0].addr, bytes16(uint128(1)), 1);
+
+        vm.expectRevert(IPQGuardOnePointThree.GuardDisabled.selector);
+        guard.verifySignatures(keccak256("msg"), "");
 
         _execTwoOwnerCall(wallet, wallets, address(wallet), abi.encodeCall(wallet.setGuard, (address(0))));
         assertEq(SafeLib.getGuard(wallet), address(0));
+
+        // Active v1.3.0 guard disabled upon removal causes its paired handler to reject ERC-1271 (empty and signed)
+        ISafe wallet2 = _deploySafeProxy("v130_proxy", v130SafeL2, ownerAddrs, 2, address(0), bytes32(uint256(99)));
+        PQGuardOnePointThree activeGuard =
+            _installGuardV13(wallet2, SAFE_SINGLETON_FACTORY, bytes32(uint256(99)), wallets);
+        assertFalse(activeGuard.disabled());
+        assertEq(SafeLib.getFallback(wallet2), activeGuard.fallbackHandler());
+
+        vm.expectEmit(true, true, true, true, address(activeGuard));
+        emit PQGuardOnePointThree.Uninstalled();
+        _execTwoOwnerCall(wallet2, wallets, address(wallet2), abi.encodeCall(wallet2.setGuard, (address(0))));
+        assertTrue(activeGuard.disabled());
+
+        vm.expectRevert(IPQGuardOnePointThree.GuardDisabled.selector);
+        ISignatureValidator(address(wallet2)).isValidSignature(keccak256("a"), "");
+
+        vm.expectRevert(IPQGuardOnePointThree.GuardDisabled.selector);
+        ISignatureValidator(address(wallet2)).isValidSignature(keccak256("a"), hex"deadbeef");
+
+        // Deploying v1.3.0 on chainId >= 2^53 also disables cleanly without deploying a handler
+        vm.chainId(1 << 53);
+        (bytes memory highChainInit, address highChainPred) =
+            _v13Deployment(wallet2, SAFE_SINGLETON_FACTORY, bytes32(uint256(100)));
+        vm.expectEmit(true, true, true, true, highChainPred);
+        emit PQGuardOnePointThree.Uninstalled();
+        PQGuardOnePointThree highChainGuard =
+            PQGuardOnePointThree(_deployViaFactory(SAFE_SINGLETON_FACTORY, bytes32(uint256(100)), highChainInit));
+        assertTrue(highChainGuard.disabled());
+        assertEq(highChainGuard.fallbackHandler(), address(0));
     }
 
     function test_rejectsWrongFactoryAndWrongVersionAndCompatFallback() public {
@@ -419,6 +458,13 @@ contract PQGuardTest is SafeTestBase {
         );
         vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureLength.selector, 0, type(uint256).max));
         guard.verifySignatures(digest, badLen);
+
+        // Dirty upper 96 bits in FALLBACK_HANDLER_STORAGE_SLOT are rejected by abi.decode
+        bytes32 dirtySlot = bytes32((uint256(1) << 224) | uint256(uint160(guard.fallbackHandler())));
+        vm.store(address(safe15), bytes32(StorageSlot.unwrap(SafeLib.FALLBACK_HANDLER_STORAGE_SLOT)), dirtySlot);
+        vm.prank(address(safe15));
+        vm.expectRevert();
+        guard.supportsInterface(type(ITransactionGuard).interfaceId);
 
         vm.chainId(1 << 53);
         vm.prank(SAFE_SINGLETON_FACTORY);

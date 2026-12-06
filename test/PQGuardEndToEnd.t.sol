@@ -113,11 +113,12 @@ contract PQGuardEndToEndTest is SafeTestBase {
             vm.etch(wallets[0].addr, "");
         }
 
-        // Nonce 2: Root rotation inside a Safe transaction (verified under epoch 1, rotates wallets[0] to epoch 2)
+        // Nonce 2: Root rotation inside a Safe transaction after a network chain-ID change
+        //          (verified under keyChainId = 31337, epoch 1; rotates wallets[0] to epoch 2).
+        //          Nonce 3 and the ERC-1271 checks below also execute on the changed live chain ID.
         //          Also exercises v == 1 pre-approved hash for wallets[1].
         {
             bytes memory rotateData = abi.encodeCall(PQGuardBase.setRoot, (wallets[0].addr, w0RootE2, 2));
-            // The owners keep their enrolled keys when the network changes its transaction domain.
             vm.chainId(type(uint64).max);
             bytes32 h2 = _txHash(safe15, address(guard15), 0, rotateData, Enum.Operation.Call);
             vm.prank(wallets[1].addr);
