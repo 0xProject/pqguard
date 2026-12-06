@@ -140,26 +140,20 @@ abstract contract SafeTestBase is Test {
         safe.setup(owners, threshold, address(0), "", fallbackHandler, address(0), 0, payable(address(0)));
     }
 
-    function _v13Deployment(ISafe safe, address factory, bytes32 salt)
-        internal
-        pure
-        returns (bytes memory init, address guard)
-    {
-        init = bytes.concat(type(PQGuardOnePointThree).creationCode, abi.encode(safe));
-        guard = vm.computeCreate2Address(salt, keccak256(init), factory);
+    function _deployGuardV13(ISafe safe, address factory, bytes32 salt) internal returns (PQGuardOnePointThree) {
+        bytes memory init = bytes.concat(type(PQGuardOnePointThree).creationCode, abi.encode(safe));
+        return PQGuardOnePointThree(_deployViaFactory(factory, salt, init));
     }
 
     function _installGuardV13(ISafe safe, address factory, bytes32 salt, Vm.Wallet[] memory owners)
         internal
         returns (PQGuardOnePointThree guard)
     {
-        (bytes memory init, address predicted) = _v13Deployment(safe, factory, salt);
-        address handler = vm.computeCreateAddress(predicted, 1);
-        _execTwoOwnerCall(safe, owners, address(safe), abi.encodeCall(safe.setFallbackHandler, (handler)));
-        _execTwoOwnerCall(safe, owners, address(safe), abi.encodeCall(safe.setGuard, (predicted)));
-
-        guard = PQGuardOnePointThree(_deployViaFactory(factory, salt, init));
-        assertFalse(guard.disabled());
+        guard = _deployGuardV13(safe, factory, salt);
+        _execTwoOwnerCall(
+            safe, owners, address(safe), abi.encodeCall(safe.setFallbackHandler, (guard.fallbackHandler()))
+        );
+        _execTwoOwnerCall(safe, owners, address(safe), abi.encodeCall(safe.setGuard, (address(guard))));
     }
 
     function _deployGuardV14(ISafe safe, bytes32 salt) internal returns (PQGuardOnePointFourPointOne) {

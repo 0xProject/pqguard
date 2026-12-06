@@ -44,33 +44,15 @@ cargo test --release
 
 ## Installing a Guard on a Safe
 
-Deploy guards through the same canonical `CREATE2` factory that deployed the Safe singleton (`0x914d7Fec6aaC8cd542e72Bca78B30650d45643d7` Safe Singleton Factory, `0x4e59b44847b379578588920cA78FbF26c0B4956C` Nick's factory, `0xC0DEb853af168215879d284cc8B4d0A645fA9b0E` ERC-7955, or `0x0000000000000000000000000000000000000012` EIP-7997).
+Deploy guards through the same canonical `CREATE2` factory that deployed the Safe singleton (`0x914d7Fec6aaC8cd542e72Bca78B30650d45643d7` Safe Singleton Factory, `0x4e59b44847b379578588920cA78FbF26c0B4956C` Nick's factory, `0xC0DEb853af168215879d284cc8B4d0A645fA9b0E` ERC-7955, or `0x0000000000000000000000000000000000000012` EIP-7997). All three Safe versions (`v1.3.0`, `v1.4.1`, and `v1.5.0`) follow the same deployment order:
 
-### Safe `v1.4.1` and `v1.5.0`
+1. Deploy `PQGuardOnePointThree(safe)`, `PQGuardOnePointFourPointOne(safe)`, or `PQGuardOnePointFive(safe)` through the factory. The constructor checks the chain ID bound, EVM version, factory, Safe proxy codehash, and on-chain presence of at least one canonical singleton, then deploys the paired fallback handler at `guard.fallbackHandler()`. Because `safe.masterCopy()` and `safe.isOwner(...)` are deferred out of the constructor, a Safe can pre-deploy a newer guard before migrating its singleton.
+2. In one Safe batch (or separate transactions in order):
+   - Call `safe.setFallbackHandler(guard.fallbackHandler())` (or `address(0)`, or Safe `v1.5.0`'s canonical `TokenCallbackHandler` if `ERC-1271` is not needed).
+   - Call `safe.setGuard(address(guard))`. On Safe `v1.4.1` and `v1.5.0`, Safe validates the configuration through `supportsInterface` during `setGuard`. Safe `v1.3.0` does not call `supportsInterface` (and `PQGuardOnePointThree` omits `IERC165` so Safe `v1.4.1`/`v1.5.0` reject it with `GS300`).
+   - Call `guard.setRoot(owner, root, 1)` from the Safe for each owner to enroll. Activating any nonzero root requires `guard` to be installed on `safe` with a supported singleton, an allowed fallback handler, and neither `guard` nor `fallbackHandler` listed as an owner.
 
-1. Deploy `PQGuardOnePointFourPointOne(safe)` or `PQGuardOnePointFive(safe)` through the factory. The constructor deploys the paired fallback handler at `guard.fallbackHandler()`.
-2. In one Safe batch (or two transactions in order), set the fallback handler to `guard.fallbackHandler()` (or `address(0)`, or Safe `v1.5.0`'s canonical `TokenCallbackHandler` if `ERC-1271` is not needed) and then call `safe.setGuard(address(guard))`. Safe validates the configuration via `supportsInterface` during `setGuard`.
-3. Call `guard.setRoot(owner, root, 1)` from the Safe for each owner to enroll.
-
-### Safe `v1.3.0`
-
-Safe `v1.3.0` does not call `supportsInterface` during `setGuard`, so `PQGuardOnePointThree` verifies that the Safe already points to it during deployment. Use a fresh, unguessable `32`-byte `SALT` so an observer cannot front-run deployment and disable the guard before `setGuard` executes.
-
-1. Compute the predicted guard address and its `CREATE` nonce-1 paired handler address (using Foundry `1.9+`; for Safe Singleton Factory or Nick's factory, deployment calldata is `salt || init_code`):
-
-   ```sh
-   bytecode=$(forge inspect src/PQGuard.sol:PQGuardOnePointThree bytecode)
-   arguments=$(cast abi-encode 'constructor(address)' "$SAFE")
-   init_code=$(cast concat-hex "$bytecode" "$arguments")
-   guard=$(cast compute-address "$FACTORY" --salt "$SALT" --init-code "$init_code")
-   handler=$(cast compute-address "$guard" --nonce 1)
-   ```
-
-2. From the Safe, authorize `setFallbackHandler(handler)` (or `address(0)` for transaction protection without `ERC-1271`) followed by `setGuard(guard)` in one Safe batch. Between `setGuard(guard)` and guard deployment, owner transactions cannot execute because the guard address has no code yet.
-3. From an independent account, deploy `init_code` via `FACTORY` with `SALT`.
-4. Verify `guard.safe() == SAFE`, `guard.fallbackHandler() == handler`, and `guard.disabled() == false`, then enroll owner roots via `guard.setRoot(owner, root, 1)` through the Safe.
-
-If any deploy-time check fails (deployment before selection, incompatible fallback handler, or `block.chainid >= 2^53`), `PQGuardOnePointThree` emits `Uninstalled()`, sets `disabled() == true` permanently, skips deploying the paired handler, and fails open so the Safe owners can clear the guard and retry with a fresh salt. Removing an active `v1.3.0` guard also sets `disabled() == true` permanently; never reinstall a disabled `v1.3.0` instance.
+If a Safe `v1.3.0` owner installs `PQGuardOnePointThree` while `CompatibilityFallbackHandler` or an unsupported singleton is still configured, `setRoot` and ordinary transactions revert until the owners execute a Safe transaction calling `setFallbackHandler(...)` or `setGuard(address(0))` (both of which pass `checkAfterExecution`).
 
 ## Rust Signer CLI (`pqguard-signer`)
 

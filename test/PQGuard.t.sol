@@ -8,8 +8,13 @@ import {IERC165} from "@safe/interfaces/IERC165.sol";
 import {ISafe} from "@safe/interfaces/ISafe.sol";
 import {ISignatureValidator} from "@safe/interfaces/ISignatureValidator.sol";
 import {Enum} from "@safe/libraries/Enum.sol";
-import {PQGuardBase, PQGuardOnePointFive, PQGuardOnePointFourPointOne, PQGuardOnePointThree} from "../src/PQGuard.sol";
-import {IPQGuardOnePointThree} from "../src/PQFallbackHandler.sol";
+import {
+    IGuard,
+    PQGuardBase,
+    PQGuardOnePointFive,
+    PQGuardOnePointFourPointOne,
+    PQGuardOnePointThree
+} from "../src/PQGuard.sol";
 import {SafeLib, StorageSlot} from "../src/SafeLib.sol";
 import {
     AlwaysValidErc1271,
@@ -43,16 +48,36 @@ contract PQGuardTest is SafeTestBase {
     }
 
     function test_deployAndSanityChecks_v13_v14_v15() public {
+        assertEq(type(IGuard).interfaceId, type(ITransactionGuard).interfaceId);
+
         // v1.3.0 L1 & L2 via Safe Singleton Factory, plus v1.3.0 canonical via Nick's factory
         ISafe safe13L1 = _deploySafeProxy("v130_proxy", v130SafeL1, ownerAddrs, 2, address(0), bytes32(uint256(1)));
-        (bytes memory init,) = _v13Deployment(safe13L1, SAFE_SINGLETON_FACTORY, bytes32(0));
-        PQGuardOnePointThree early = PQGuardOnePointThree(_deployViaFactory(SAFE_SINGLETON_FACTORY, bytes32(0), init));
-        assertTrue(early.disabled());
         PQGuardOnePointThree guard13L1 =
             _installGuardV13(safe13L1, SAFE_SINGLETON_FACTORY, bytes32(uint256(1)), wallets);
         assertEq(address(guard13L1.safe()), address(safe13L1));
-        _execTwoOwnerCall(safe13L1, wallets, address(safe13L1), abi.encodeCall(safe13L1.setGuard, (address(0))));
-        assertTrue(guard13L1.disabled());
+
+        // v1.3.0 guard omits IERC165 completely
+        (bool hasErc165,) =
+            address(guard13L1).staticcall(abi.encodeCall(IERC165.supportsInterface, (type(IERC165).interfaceId)));
+        assertFalse(hasErc165);
+
+        // Uninstalling and reinstalling v1.3.0 resumes enforcement instead of failing open
+        _execTwoOwnerCall(
+            safe13L1,
+            wallets,
+            address(guard13L1),
+            abi.encodeCall(PQGuardBase.setRoot, (wallets[0].addr, bytes16(keccak256("v13-reinstall")), 1))
+        );
+        vm.prank(address(safe13L1));
+        safe13L1.setGuard(address(0));
+        vm.prank(address(safe13L1));
+        safe13L1.setGuard(address(guard13L1));
+        CallTarget target = new CallTarget();
+        bytes memory bumpData = abi.encodeCall(CallTarget.bump, ());
+        bytes32 hReinstall = _txHash(safe13L1, address(target), 0, bumpData, Enum.Operation.Call);
+        bytes memory ecdsaOnly = bytes.concat(_signEcdsa(wallets[0], hReinstall), _signEcdsa(wallets[1], hReinstall));
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureLength.selector, 130, 130 + 1332));
+        _execSafeTx(safe13L1, address(target), 0, bumpData, Enum.Operation.Call, ecdsaOnly);
 
         ISafe safe13L2 = _deploySafeProxy("v130_proxy", v130SafeL2, ownerAddrs, 2, address(0), bytes32(uint256(2)));
         PQGuardOnePointThree guard13L2 =
@@ -77,6 +102,11 @@ contract PQGuardTest is SafeTestBase {
         PQGuardOnePointFourPointOne guard14L2 = _deployGuardV14(safe14L2, bytes32(uint256(5)));
         assertEq(address(guard14L2.safe()), address(safe14L2));
 
+        // Passing a v1.3.0 guard to Safe v1.4.1 setGuard reverts because v1.3.0 omits IERC165
+        vm.prank(address(safe14L2));
+        vm.expectRevert();
+        safe14L2.setGuard(address(guard13L2));
+
         // v1.5.0 L1 (with canonical TokenCallbackHandler) & L2 (with paired PQFallbackHandler)
         ISafe safe15L1 =
             _deploySafeProxy("v150_proxy", v150SafeL1, ownerAddrs, 2, v150TokenCallback, bytes32(uint256(6)));
@@ -99,58 +129,120 @@ contract PQGuardTest is SafeTestBase {
         assertFalse(guard15L2.supportsInterface(type(ITransactionGuard).interfaceId));
     }
 
-    function test_v13_incompatibleHandlerLeavesOwnersAbleToRecover() public {
+    function test_v13_misconfigurationRejectsSetRootAndAllowsRecovery() public {
         ISafe wallet = _deploySafeProxy("v130_proxy", v130SafeL1, ownerAddrs, 2, v130CompatFallback, bytes32(0));
-        (bytes memory init, address predicted) = _v13Deployment(wallet, SAFE_SINGLETON_FACTORY, bytes32(0));
-        _execTwoOwnerCall(wallet, wallets, address(wallet), abi.encodeCall(wallet.setGuard, (predicted)));
+        PQGuardOnePointThree guard = _deployGuardV13(wallet, SAFE_SINGLETON_FACTORY, bytes32(0));
 
-        vm.expectEmit(true, true, true, true, predicted);
-        emit PQGuardOnePointThree.Uninstalled();
-        PQGuardOnePointThree guard = PQGuardOnePointThree(_deployViaFactory(SAFE_SINGLETON_FACTORY, bytes32(0), init));
-        assertTrue(guard.disabled());
-        assertEq(guard.fallbackHandler(), address(0));
-
+        // setRoot before setGuard and with CompatibilityFallbackHandler reverts IncorrectFallbackHandler
         vm.prank(address(wallet));
-        assertFalse(guard.supportsInterface(type(ITransactionGuard).interfaceId));
-
-        vm.prank(address(wallet));
-        vm.expectRevert(IPQGuardOnePointThree.GuardDisabled.selector);
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.IncorrectFallbackHandler.selector, v130CompatFallback));
         guard.setRoot(wallets[0].addr, bytes16(uint128(1)), 1);
 
-        vm.expectRevert(IPQGuardOnePointThree.GuardDisabled.selector);
-        guard.verifySignatures(keccak256("msg"), "");
+        // Even after switching fallback handler, setRoot before setGuard reverts GuardNotInstalled
+        _execTwoOwnerCall(
+            wallet, wallets, address(wallet), abi.encodeCall(wallet.setFallbackHandler, (guard.fallbackHandler()))
+        );
+        vm.prank(address(wallet));
+        vm.expectRevert(PQGuardBase.GuardNotInstalled.selector);
+        guard.setRoot(wallets[0].addr, bytes16(uint128(1)), 1);
 
-        _execTwoOwnerCall(wallet, wallets, address(wallet), abi.encodeCall(wallet.setGuard, (address(0))));
-        assertEq(SafeLib.getGuard(wallet), address(0));
+        // Install guard while CompatibilityFallbackHandler is still active
+        _execTwoOwnerCall(
+            wallet, wallets, address(wallet), abi.encodeCall(wallet.setFallbackHandler, (v130CompatFallback))
+        );
+        _execTwoOwnerCall(wallet, wallets, address(wallet), abi.encodeCall(wallet.setGuard, (address(guard))));
 
-        // Active v1.3.0 guard disabled upon removal causes its paired handler to reject ERC-1271 (empty and signed)
-        ISafe wallet2 = _deploySafeProxy("v130_proxy", v130SafeL2, ownerAddrs, 2, address(0), bytes32(uint256(99)));
-        PQGuardOnePointThree activeGuard =
-            _installGuardV13(wallet2, SAFE_SINGLETON_FACTORY, bytes32(uint256(99)), wallets);
-        assertFalse(activeGuard.disabled());
-        assertEq(SafeLib.getFallback(wallet2), activeGuard.fallbackHandler());
+        // Ordinary transaction reverts IncorrectFallbackHandler in checkAfterExecution
+        CallTarget target = new CallTarget();
+        bytes memory bumpData = abi.encodeCall(CallTarget.bump, ());
+        bytes32 hBump = _txHash(wallet, address(target), 0, bumpData, Enum.Operation.Call);
+        bytes memory sigsBump = bytes.concat(_signEcdsa(wallets[0], hBump), _signEcdsa(wallets[1], hBump));
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.IncorrectFallbackHandler.selector, v130CompatFallback));
+        _execSafeTx(wallet, address(target), 0, bumpData, Enum.Operation.Call, sigsBump);
 
-        vm.expectEmit(true, true, true, true, address(activeGuard));
-        emit PQGuardOnePointThree.Uninstalled();
-        _execTwoOwnerCall(wallet2, wallets, address(wallet2), abi.encodeCall(wallet2.setGuard, (address(0))));
-        assertTrue(activeGuard.disabled());
+        // setRoot also rejects activating a key while CompatibilityFallbackHandler is set
+        vm.prank(address(wallet));
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.IncorrectFallbackHandler.selector, v130CompatFallback));
+        guard.setRoot(wallets[0].addr, bytes16(uint128(1)), 1);
 
-        vm.expectRevert(IPQGuardOnePointThree.GuardDisabled.selector);
-        ISignatureValidator(address(wallet2)).isValidSignature(keccak256("a"), "");
+        // Owners can recover either by setting the paired handler or by clearing the guard
+        _execTwoOwnerCall(
+            wallet, wallets, address(wallet), abi.encodeCall(wallet.setFallbackHandler, (guard.fallbackHandler()))
+        );
+        _execTwoOwnerCall(
+            wallet,
+            wallets,
+            address(guard),
+            abi.encodeCall(PQGuardBase.setRoot, (wallets[0].addr, bytes16(uint128(1)), 1))
+        );
+        (bytes16 root, uint32 epoch) = guard.signerKey(wallets[0].addr);
+        assertEq(root, bytes16(uint128(1)));
+        assertEq(epoch, 1);
 
-        vm.expectRevert(IPQGuardOnePointThree.GuardDisabled.selector);
-        ISignatureValidator(address(wallet2)).isValidSignature(keccak256("a"), hex"deadbeef");
+        // Unsupported singleton installed under v1.3.0 guard still lets owners recover via setGuard(0)
+        address canonicalV130L2 = _deployViaFactory(NICKS_FACTORY, bytes32(0), _artifact("v130_safe_l2"));
+        bytes memory proxyInit = bytes.concat(_artifact("v130_proxy"), abi.encode(canonicalV130L2));
+        ISafe wrongSingletonSafe = ISafe(payable(_deployViaFactory(NICKS_FACTORY, bytes32(uint256(99)), proxyInit)));
+        wrongSingletonSafe.setup(ownerAddrs, 2, address(0), "", address(0), address(0), 0, payable(address(0)));
 
-        // Deploying v1.3.0 on chainId >= 2^53 also disables cleanly without deploying a handler
+        // Constructor defers masterCopy(), so deployment succeeds, while setRoot and normal txs reject the singleton
+        PQGuardOnePointThree mismatchedGuard =
+            _deployGuardV13(wrongSingletonSafe, SAFE_SINGLETON_FACTORY, bytes32(uint256(99)));
+        _execTwoOwnerCall(
+            wrongSingletonSafe,
+            wallets,
+            address(wrongSingletonSafe),
+            abi.encodeCall(wrongSingletonSafe.setGuard, (address(mismatchedGuard)))
+        );
+
+        vm.prank(address(wrongSingletonSafe));
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.UnexpectedSingleton.selector, canonicalV130L2));
+        mismatchedGuard.setRoot(wallets[0].addr, bytes16(uint128(1)), 1);
+
+        bytes32 hWrong = _txHash(wrongSingletonSafe, address(target), 0, bumpData, Enum.Operation.Call);
+        bytes memory sigsWrong = bytes.concat(_signEcdsa(wallets[0], hWrong), _signEcdsa(wallets[1], hWrong));
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.UnexpectedSingleton.selector, canonicalV130L2));
+        _execSafeTx(wrongSingletonSafe, address(target), 0, bumpData, Enum.Operation.Call, sigsWrong);
+
+        // Recovery via setGuard(0) exits checkAfterExecution early and unbricks the Safe
+        _execTwoOwnerCall(
+            wrongSingletonSafe,
+            wallets,
+            address(wrongSingletonSafe),
+            abi.encodeCall(wrongSingletonSafe.setGuard, (address(0)))
+        );
+        assertEq(SafeLib.getGuard(wrongSingletonSafe), address(0));
+
+        // Deploying v1.3.0 on chainId >= 2^53 reverts in constructor
         vm.chainId(1 << 53);
-        (bytes memory highChainInit, address highChainPred) =
-            _v13Deployment(wallet2, SAFE_SINGLETON_FACTORY, bytes32(uint256(100)));
-        vm.expectEmit(true, true, true, true, highChainPred);
-        emit PQGuardOnePointThree.Uninstalled();
-        PQGuardOnePointThree highChainGuard =
-            PQGuardOnePointThree(_deployViaFactory(SAFE_SINGLETON_FACTORY, bytes32(uint256(100)), highChainInit));
-        assertTrue(highChainGuard.disabled());
-        assertEq(highChainGuard.fallbackHandler(), address(0));
+        vm.prank(SAFE_SINGLETON_FACTORY);
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.ChainIdTooLarge.selector, uint256(1 << 53)));
+        new PQGuardOnePointThree(wallet);
+    }
+
+    function test_deferredSingletonAndOwnerChecksSupportPreMigrationDeployment() public {
+        // Pre-deploy a v1.4.1 guard for a Safe still running v1.3.0 before migrating its singleton
+        ISafe safe13 = _deploySafeProxy("v130_proxy", v130SafeL2, ownerAddrs, 2, address(0), bytes32(uint256(12)));
+        PQGuardOnePointFourPointOne guard14 = _deployGuardV14(safe13, bytes32(uint256(12)));
+
+        // While still on v1.3.0 singleton, supportsInterface returns false
+        vm.prank(address(safe13));
+        assertFalse(guard14.supportsInterface(type(ITransactionGuard).interfaceId));
+
+        // After migrating singleton slot to v1.4.1, setGuard succeeds
+        vm.store(address(safe13), bytes32(0), bytes32(uint256(uint160(v141SafeL2))));
+        _installGuardAndHandler(safe13, guard14);
+        assertEq(SafeLib.getGuard(safe13), address(guard14));
+
+        // If guard or handler is added as an owner, supportsInterface rejects installation
+        ISafe safe15 = _deploySafeProxy("v150_proxy", v150SafeL2, ownerAddrs, 2, address(0), bytes32(uint256(13)));
+        PQGuardOnePointFive guard15 = _deployGuardV15(safe15, bytes32(uint256(13)));
+        vm.startPrank(address(safe15));
+        safe15.addOwnerWithThreshold(guard15.fallbackHandler(), 2);
+        assertFalse(guard15.supportsInterface(type(ITransactionGuard).interfaceId));
+        vm.expectRevert(bytes("GS300"));
+        safe15.setGuard(address(guard15));
+        vm.stopPrank();
     }
 
     function test_rejectsWrongFactoryAndWrongVersionAndCompatFallback() public {
@@ -161,7 +253,12 @@ contract PQGuardTest is SafeTestBase {
         vm.expectRevert(PQGuardBase.UnsupportedSafeDeployment.selector);
         new PQGuardOnePointFive(safe15);
 
-        // Deploying v1.4.1 Guard for a v1.5.0 Safe must fail (proxy codehash & singleton mismatch)
+        // Deploying through a supported factory with no v1.5.0 singleton deployed on-chain reverts
+        bytes memory missingSingletonInit = bytes.concat(type(PQGuardOnePointFive).creationCode, abi.encode(safe15));
+        (bool missingOk,) = NICKS_FACTORY.call(bytes.concat(bytes32(uint256(10)), missingSingletonInit));
+        assertFalse(missingOk);
+
+        // Deploying v1.4.1 Guard for a v1.5.0 Safe must fail (proxy codehash mismatch)
         bytes memory badVersionInit = bytes.concat(type(PQGuardOnePointFourPointOne).creationCode, abi.encode(safe15));
         (bool ok,) = SAFE_SINGLETON_FACTORY.call(bytes.concat(bytes32(uint256(10)), badVersionInit));
         assertFalse(ok);
@@ -202,6 +299,15 @@ contract PQGuardTest is SafeTestBase {
         safe15.setFallbackHandler(handler);
         (bool fallbackCallOk,) = address(safe15).call(abi.encodeCall(PQGuardBase.setRoot, (wallets[0].addr, root1, 1)));
         assertFalse(fallbackCallOk);
+
+        // Nonzero setRoot before guard installation reverts GuardNotInstalled
+        vm.prank(address(safe15));
+        vm.expectRevert(PQGuardBase.GuardNotInstalled.selector);
+        guard.setRoot(wallets[0].addr, root1, 1);
+
+        // Install guard before enrolling roots
+        vm.prank(address(safe15));
+        safe15.setGuard(address(guard));
 
         // Zero epoch with nonzero root reverts
         vm.prank(address(safe15));
