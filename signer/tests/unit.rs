@@ -433,3 +433,44 @@ fn safe_v15_hashes_and_signature_appending() {
     );
     assert!(matches!(dup_err, Err(SignerError::DuplicateOwner(a)) if a == owner_low));
 }
+
+#[test]
+fn save_atomic_retries_past_stale_temp_file() {
+    use pqguard_signer::{BucketCache, N, NUM_BUCKETS};
+    use std::fs;
+
+    let ctx = SigningContext::new(
+        1,
+        address!("1111111111111111111111111111111111111111"),
+        address!("2222222222222222222222222222222222222222"),
+        address!("3333333333333333333333333333333333333333"),
+        1,
+    )
+    .unwrap();
+    let cache = BucketCache {
+        context: ctx,
+        bucket_roots: Box::new([[0x42u8; N]; NUM_BUCKETS]),
+    };
+
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("pqguard_save_atomic_{pid}"));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let target = dir.join("bucket.cache");
+    // Pre-create stale sibling temp files for seq 0..3 so File::create_new must retry.
+    let stale_paths: Vec<_> = (0..3)
+        .map(|seq| dir.join(format!(".bucket.cache.tmp.{pid}.{seq}")))
+        .collect();
+    for p in &stale_paths {
+        fs::write(p, b"stale").unwrap();
+    }
+
+    cache.save_atomic(&target).unwrap();
+    assert_eq!(BucketCache::load(&target).unwrap(), cache);
+    for p in &stale_paths {
+        assert_eq!(fs::read(p).unwrap(), b"stale");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

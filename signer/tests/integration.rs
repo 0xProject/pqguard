@@ -329,6 +329,103 @@ fn full_bucket_cache_sign_verify_sync_and_cli_lifecycle() {
     assert!(!collision.status.success());
     assert_eq!(fs::read_to_string(&seed_file).unwrap().trim(), seed_hex);
 
+    // Hardlink, symlink, non-existent parent `..` traversal, and redirected stdin collisions are rejected
+    // without creating junk directories or modifying the seed file.
+    let hardlink = unique_tmp_path("seed_hardlink.hex");
+    let _ = fs::remove_file(&hardlink);
+    fs::hard_link(&seed_file, &hardlink).unwrap();
+    let hardlink_out = Command::new(bin)
+        .arg("build-cache")
+        .args(file_context)
+        .arg("--cache")
+        .arg(&hardlink)
+        .output()
+        .unwrap();
+    assert!(!hardlink_out.status.success());
+    let _ = fs::remove_file(&hardlink);
+
+    #[cfg(unix)]
+    {
+        let symlink = unique_tmp_path("seed_symlink.hex");
+        let _ = fs::remove_file(&symlink);
+        std::os::unix::fs::symlink(&seed_file, &symlink).unwrap();
+        let symlink_out = Command::new(bin)
+            .arg("build-cache")
+            .args(file_context)
+            .arg("--cache")
+            .arg(&symlink)
+            .output()
+            .unwrap();
+        assert!(!symlink_out.status.success());
+        let _ = fs::remove_file(&symlink);
+    }
+
+    let junk_parent = unique_tmp_path("should_not_be_created");
+    let _ = fs::remove_dir_all(&junk_parent);
+    let traversal_cache = junk_parent.join("..").join(seed_file.file_name().unwrap());
+    let traversal_out = Command::new(bin)
+        .arg("build-cache")
+        .args(file_context)
+        .arg("--cache")
+        .arg(&traversal_cache)
+        .output()
+        .unwrap();
+    assert!(!traversal_out.status.success());
+    assert!(!junk_parent.exists());
+
+    let stdin_seed = fs::File::open(&seed_file).unwrap();
+    let stdin_collision = Command::new(bin)
+        .args([
+            "build-cache",
+            "--chain-id",
+            "31337",
+            "--safe",
+            &safe_hex,
+            "--guard",
+            &guard_hex,
+            "--signer",
+            &signer_hex,
+            "--epoch",
+            "1",
+            "--seed-stdin",
+            "--cache",
+            seed_file.to_str().unwrap(),
+        ])
+        .stdin(Stdio::from(stdin_seed))
+        .output()
+        .unwrap();
+    assert!(!stdin_collision.status.success());
+    assert_eq!(fs::read_to_string(&seed_file).unwrap().trim(), seed_hex);
+
+    // Invalid seed must fail before creating missing parent directories for --cache
+    let bad_seed = unique_tmp_path("bad_seed.hex");
+    fs::write(&bad_seed, "not-hex\n").unwrap();
+    let bad_parent = unique_tmp_path("bad_seed_parent");
+    let _ = fs::remove_dir_all(&bad_parent);
+    let bad_seed_out = Command::new(bin)
+        .args([
+            "build-cache",
+            "--chain-id",
+            "31337",
+            "--safe",
+            &safe_hex,
+            "--guard",
+            &guard_hex,
+            "--signer",
+            &signer_hex,
+            "--epoch",
+            "1",
+            "--seed-file",
+            bad_seed.to_str().unwrap(),
+            "--cache",
+            bad_parent.join("out.cache").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_seed_out.status.success());
+    assert!(!bad_parent.exists());
+    let _ = fs::remove_file(&bad_seed);
+
     let out_sign_append = Command::new(bin)
         .arg("sign")
         .args(file_context)

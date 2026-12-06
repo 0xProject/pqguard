@@ -1,6 +1,6 @@
-use std::fs;
-use std::io::{self, BufRead};
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::{self, BufRead, Read};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use alloy_primitives::{Address, B256};
@@ -69,7 +69,7 @@ enum Command {
         ctx: ContextArgs,
         #[command(flatten)]
         seed: SeedArgs,
-        /// Optional bucket cache file path (loaded if valid, otherwise built and written atomically).
+        /// Optional bucket cache file path (reusing an existing file requires --expect-root).
         #[arg(long)]
         cache: Option<PathBuf>,
         /// Optional 16-byte on-chain root to synchronize and authenticate against.
@@ -185,30 +185,22 @@ impl ContextArgs {
 }
 
 impl SeedArgs {
-    fn read_master_seed(&self, cache: Option<&Path>) -> Result<MasterSeed, SignerError> {
-        if let Some(cache) = cache.filter(|_| self.seed_file.is_some() || self.seed_stdin) {
-            // A path such as new/../seed can start referring to the seed when its parent is created.
-            if let Some(parent) = cache.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            if cache.try_exists()? {
-                let input = match &self.seed_file {
-                    Some(path) => Handle::from_path(path)?,
-                    None => Handle::stdin()?,
-                };
-                if input == Handle::from_path(cache)? {
-                    return Err(SignerError::InvalidCache(
-                        "--cache and the master seed input refer to the same file".into(),
-                    ));
-                }
-            }
-        }
-        let raw = if let Some(path) = &self.seed_file {
-            Zeroizing::new(fs::read_to_string(path)?)
+    /// Reads and parses the 32-byte master seed without touching the cache path.
+    ///
+    /// Returns the open file handle when reading from a file or stdin so the caller can reject
+    /// cache output paths that resolve to the same underlying file without creating directories.
+    fn read_master_seed(&self) -> Result<(MasterSeed, Option<Handle>), SignerError> {
+        let (raw, handle) = if let Some(path) = &self.seed_file {
+            let mut file = File::open(path)?;
+            let mut contents = Zeroizing::new(String::new());
+            file.read_to_string(&mut contents)?;
+            let handle = Handle::from_file(file)?;
+            (contents, Some(handle))
         } else if self.seed_stdin {
             let mut line = Zeroizing::new(String::new());
             io::stdin().lock().read_line(&mut line)?;
-            line
+            let handle = Handle::stdin()?;
+            (line, Some(handle))
         } else {
             let var = self.seed_env.as_deref().unwrap_or(DEFAULT_SEED_ENV);
             let val = std::env::var(var).map_err(|_| {
@@ -219,11 +211,107 @@ impl SeedArgs {
                     ),
                 }
             })?;
-            Zeroizing::new(val)
+            (Zeroizing::new(val), None)
         };
 
-        MasterSeed::from_hex(&raw)
+        Ok((MasterSeed::from_hex(&raw)?, handle))
     }
+}
+
+/// Resolves `path` to an absolute path by canonicalizing its longest existing ancestor and
+/// lexically normalizing any remaining components (such as `new/../seed`) without mutating disk.
+fn resolve_without_creating(path: &Path) -> io::Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+
+    // Walk up until we find an existing ancestor so symlinks in existing directories resolve.
+    let mut existing = abs.as_path();
+    let mut tail = Vec::new();
+    while !existing.try_exists()? {
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => break,
+        }
+    }
+
+    let mut resolved = if existing.try_exists()? {
+        fs::canonicalize(existing)?
+    } else {
+        existing.to_path_buf()
+    };
+
+    // Replay non-existing tail components (including any `..` segments) lexically.
+    let mut suffix = PathBuf::new();
+    for part in tail.into_iter().rev() {
+        suffix.push(part);
+    }
+    for comp in suffix.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(seg) => resolved.push(seg),
+            Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+
+    // Re-collapse any `..` present in `abs` itself (e.g., `existing_dir/missing/../seed`).
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(seg) => normalized.push(seg),
+            Component::RootDir => normalized.push(Path::new("/")),
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+        }
+    }
+
+    if resolved.try_exists()? {
+        Ok(resolved)
+    } else if normalized.try_exists()? {
+        fs::canonicalize(normalized)
+    } else {
+        Ok(normalized)
+    }
+}
+
+/// Validates a `--cache` path before creating any directories or performing expensive work.
+fn validate_cache_path(
+    cache: &Path,
+    seed_handle: Option<&Handle>,
+    allow_existing: bool,
+) -> Result<(), SignerError> {
+    let resolved = resolve_without_creating(cache)?;
+    if resolved.try_exists()? {
+        if resolved.is_dir() {
+            return Err(SignerError::InvalidCache(
+                "--cache path refers to a directory".into(),
+            ));
+        }
+        if let Some(input) = seed_handle {
+            if *input == Handle::from_path(&resolved)? {
+                return Err(SignerError::InvalidCache(
+                    "--cache and the master seed input refer to the same file".into(),
+                ));
+            }
+        }
+        if !allow_existing {
+            return Err(SignerError::InvalidCache(
+                "loading an existing cache requires --expect-root to authenticate it".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn run() -> Result<(), SignerError> {
@@ -232,7 +320,9 @@ fn run() -> Result<(), SignerError> {
     match cli.command {
         Command::BuildCache { ctx, seed, cache } => {
             let context = ctx.to_context()?;
-            let master = seed.read_master_seed(Some(&cache))?;
+            let (master, seed_handle) = seed.read_master_seed()?;
+            validate_cache_path(&cache, seed_handle.as_ref(), true)?;
+
             let (pub_seed, chain_seed) = context.derived_seeds()?;
             let built = BucketCache::build_from_master(&master, context)?;
             let root = built.compute_root()?;
@@ -317,32 +407,30 @@ fn run() -> Result<(), SignerError> {
             append_to,
         } => {
             let context = ctx.to_context()?;
-            let master = seed.read_master_seed(cache.as_deref())?;
             let digest = parse_b256("digest", &digest)?;
+            let expected_root = expect_root
+                .as_deref()
+                .map(|r| parse_root("expect_root", r))
+                .transpose()?;
+            let safe_sigs = append_to
+                .as_deref()
+                .map(|s| parse_bytes("append_to", s))
+                .transpose()?;
+            let (master, seed_handle) = seed.read_master_seed()?;
 
-            let signer = match expect_root {
-                Some(root_hex) => {
-                    let expected = parse_root("expect_root", &root_hex)?;
-                    sync_signer(&master, context, expected, cache.as_deref())?
-                }
-                None => {
-                    if let Some(path) = &cache {
-                        if path.exists() {
-                            return Err(SignerError::InvalidCache(
-                                "loading an existing cache requires --expect-root to authenticate it"
-                                    .into(),
-                            ));
-                        }
-                    }
-                    SyncedSigner::build(&master, context, cache.as_deref())?
-                }
+            if let Some(path) = &cache {
+                validate_cache_path(path, seed_handle.as_ref(), expected_root.is_some())?;
+            }
+
+            let signer = match expected_root {
+                Some(expected) => sync_signer(&master, context, expected, cache.as_deref())?,
+                None => SyncedSigner::build(&master, context, cache.as_deref())?,
             };
 
             let sig = signer.sign(&digest)?;
-            match append_to {
-                Some(safe_hex) => {
-                    let safe_sigs = parse_bytes("append_to", &safe_hex)?;
-                    let combined = append_pq_signatures(&safe_sigs, &[(context.signer, sig)])?;
+            match safe_sigs {
+                Some(existing) => {
+                    let combined = append_pq_signatures(&existing, &[(context.signer, sig)])?;
                     println!("0x{}", hex::encode(combined));
                 }
                 None => {

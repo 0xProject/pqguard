@@ -1,6 +1,6 @@
 use std::fmt;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -16,6 +16,7 @@ const CACHE_MAGIC: &[u8; 8] = b"PQGBC001";
 const CACHE_HEADER_LEN: usize = 84;
 const CACHE_PAYLOAD_LEN: usize = NUM_BUCKETS * N;
 pub const CACHE_FILE_LEN: usize = CACHE_HEADER_LEN + CACHE_PAYLOAD_LEN;
+const MAX_TMP_ATTEMPTS: usize = 64;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -136,8 +137,7 @@ impl BucketCache {
             }
         }
 
-        let tmp_path = temp_sibling_path(path);
-        let mut file = File::create_new(&tmp_path)?;
+        let (tmp_path, mut file) = create_unique_temp_file(path)?;
         let write_result = file.write_all(&data).and_then(|()| file.sync_all());
         drop(file);
 
@@ -158,6 +158,21 @@ impl BucketCache {
         let bytes = fs::read(path)?;
         Self::from_bytes(&bytes)
     }
+}
+
+fn create_unique_temp_file(path: &Path) -> io::Result<(PathBuf, File)> {
+    for _ in 0..MAX_TMP_ATTEMPTS {
+        let tmp_path = temp_sibling_path(path);
+        match File::create_new(&tmp_path) {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        ErrorKind::AlreadyExists,
+        "exhausted temporary file attempts for cache write",
+    ))
 }
 
 fn temp_sibling_path(path: &Path) -> PathBuf {
