@@ -35,8 +35,8 @@ pub(crate) const CODEWORD_COUNT: usize = 11;
 pub(crate) const CODEWORD_SPACE: u64 = 3_138_428_376_721;
 /// Bit width of the codeword integer in the encoder word.
 pub(crate) const CODEWORD_INTEGER_BITS: u32 = 42;
-/// Exclusive upper bound of the 32-bit rejection field of the encoder word.
-pub(crate) const REJECTION_THRESHOLD: u32 = 60_188;
+/// Exclusive upper bound (`2^16`) of the 32-bit rejection field of the encoder word.
+pub(crate) const REJECTION_THRESHOLD: u32 = 1 << 16;
 
 /// Wire length of a signature: a 4-byte counter, the salt, and for each of the two coordinates,
 /// 6 values for each layer plus one sibling for each level of the initial owner tree and of the
@@ -48,6 +48,7 @@ pub const SIGNATURE_LEN: usize = 4 + VALUE_LEN
 const _: () = {
     assert!(CODEWORD_SPACE == (CODEWORD_COUNT as u64).pow((COORDINATE_COUNT * LAYER_COUNT) as u32));
     assert!(CODEWORD_SPACE < 1 << CODEWORD_INTEGER_BITS);
+    assert!(REJECTION_THRESHOLD == 65_536);
     assert!(SIGNATURE_LEN == 1716);
 };
 

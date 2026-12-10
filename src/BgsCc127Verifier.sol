@@ -86,7 +86,7 @@ pragma solidity =0.8.39;
 /// The encoder hash, read as a 256-bit big-endian integer, has these fields:
 ///
 ///   bits 255..224  rejection field; the signature is invalid unless it is below
-///                  `REJECTION_THRESHOLD`
+///                  `REJECTION_THRESHOLD` (`65,536 = 2¹⁶`), equivalently bits 255..240 are zero
 ///   bits 223..213  bucket of coordinate 0
 ///   bits 212..207  owner tree of layer 0 of coordinate 0
 ///   bits 206..177  leaf index of layers 0..5 of coordinate 0, 5 bits each, layer 0 highest
@@ -136,8 +136,8 @@ library BgsCc127Verifier {
     /// @dev Wire length of a signature: 4 + 16 + 2⋅(6⋅6⋅16 + 6⋅16 + 11⋅16) bytes.
     uint256 internal constant SIGNATURE_LENGTH = 1716;
 
-    /// @dev Exclusive upper bound of the 32-bit rejection field of the encoder word.
-    uint256 internal constant REJECTION_THRESHOLD = 60_188;
+    /// @dev 2¹⁶, the exclusive upper bound of the 32-bit rejection field of the encoder word.
+    uint256 internal constant REJECTION_THRESHOLD = 65_536;
 
     /// @dev 11¹², the exclusive upper bound of the codeword integer of the encoder word.
     uint256 internal constant CODEWORD_SPACE = 3_138_428_376_721;
@@ -192,7 +192,8 @@ library BgsCc127Verifier {
             let encoderWord := keccak256(0x00, 0x40)
 
             let codewordInteger := and(0x3ffffffffff, shr(0x58, encoderWord))
-            if and(lt(shr(0xe0, encoderWord), REJECTION_THRESHOLD), lt(codewordInteger, CODEWORD_SPACE)) {
+            // `REJECTION_THRESHOLD` is 2^16, so bits 255..224 are below it iff bits 255..240 are zero.
+            if and(iszero(shr(0xf0, encoderWord)), lt(codewordInteger, CODEWORD_SPACE)) {
                 // Pack both 47-bit coordinate slices in consumption order: coordinate 0 in bits
                 // 46..0, coordinate 1 in bits 93..47. Each slice holds bucket (11) ||
                 // initialOwner (6) || leaves 0..5 (30, layer 5 lowest).

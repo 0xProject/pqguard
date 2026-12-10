@@ -57,8 +57,10 @@ struct Selection {
 /// Reads the fields of an encoder word. Returns `None` when the word fails a rejection check.
 fn decode_selection(encoder_word: &[u8; 32]) -> Option<Selection> {
     // Nearly every word fails this check, so it runs before the 256-bit conversion.
-    let rejection_field = u32::from_be_bytes(encoder_word[..4].try_into().expect("4 bytes"));
-    if rejection_field >= REJECTION_THRESHOLD {
+    // Because `REJECTION_THRESHOLD == 2^16`, the big-endian 32-bit rejection field in bytes 0..4
+    // is below `REJECTION_THRESHOLD` iff bytes 0 and 1 are zero.
+    const _: () = assert!(REJECTION_THRESHOLD == 1 << 16);
+    if encoder_word[0] != 0 || encoder_word[1] != 0 {
         return None;
     }
 
