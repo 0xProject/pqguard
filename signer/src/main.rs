@@ -78,12 +78,12 @@ enum Command {
         /// The 32-byte digest to sign (hex).
         #[arg(long)]
         digest: B256,
-        /// Safe signature bytes (hex) to which the 1,332-byte signature is appended.
+        /// Safe signature bytes (hex) to which the 1,716-byte signature is appended.
         #[arg(long)]
         append_to: Option<Bytes>,
     },
 
-    /// Verify a 1,332-byte signature.
+    /// Verify a 1,716-byte signature.
     Verify {
         #[command(flatten)]
         context: ContextArgs,
@@ -93,7 +93,7 @@ enum Command {
         /// The 32-byte digest (hex).
         #[arg(long)]
         digest: B256,
-        /// The 1,332-byte signature (hex).
+        /// The 1,716-byte signature (hex).
         #[arg(long)]
         signature: Bytes,
     },

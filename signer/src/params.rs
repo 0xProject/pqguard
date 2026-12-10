@@ -10,38 +10,45 @@ pub(crate) const VALUE_LEN: usize = 16;
 /// Bytes in the public seed that enters every hash of one key.
 pub(crate) const PUBLIC_SEED_LEN: usize = 11;
 
-pub(crate) const BUCKET_TREE_HEIGHT: usize = 10;
+pub(crate) const COORDINATE_COUNT: usize = 2;
+pub(crate) const BUCKET_TREE_HEIGHT: usize = 11;
+/// Buckets in one coordinate.
 pub(crate) const BUCKET_COUNT: usize = 1 << BUCKET_TREE_HEIGHT;
-pub(crate) const INITIAL_OWNER_TREE_HEIGHT: usize = 2;
+/// Buckets across both coordinates.
+pub(crate) const TOTAL_BUCKET_COUNT: usize = COORDINATE_COUNT * BUCKET_COUNT;
+pub(crate) const INITIAL_OWNER_TREE_HEIGHT: usize = 6;
 /// Owner trees in layer 0 of a bucket.
 pub(crate) const INITIAL_OWNER_COUNT: usize = 1 << INITIAL_OWNER_TREE_HEIGHT;
-pub(crate) const OWNER_TREE_HEIGHT: usize = 6;
+pub(crate) const OWNER_TREE_HEIGHT: usize = 5;
 /// Leaves of one owner tree. Leaf `i` links to owner tree `i` of the next layer, so this is also
 /// the number of owner trees in each layer after layer 0.
 pub(crate) const LEAF_COUNT: usize = 1 << OWNER_TREE_HEIGHT;
-pub(crate) const LAYER_COUNT: usize = 10;
+pub(crate) const LAYER_COUNT: usize = 6;
 
 /// Steps in the guard chain of a leaf.
 pub(crate) const GUARD_CHAIN_STEPS: u8 = 2;
-/// Chain steps that the verifier performs in one layer, summed over the six chains of a codeword.
-pub(crate) const CODEWORD_STEP_SUM: u8 = 3;
-pub(crate) const CODEWORD_COUNT: usize = 25;
-/// `CODEWORD_COUNT ^ LAYER_COUNT`, the exclusive upper bound of the codeword integer.
-pub(crate) const CODEWORD_SPACE: u64 = 95_367_431_640_625;
+/// Chain steps that the verifier performs in one layer, summed over the five chains of a codeword.
+pub(crate) const CODEWORD_STEP_SUM: u8 = 2;
+pub(crate) const CODEWORD_COUNT: usize = 11;
+/// `CODEWORD_COUNT ^ (COORDINATE_COUNT * LAYER_COUNT)`, the exclusive upper bound of the codeword
+/// integer.
+pub(crate) const CODEWORD_SPACE: u64 = 3_138_428_376_721;
 /// Bit width of the codeword integer in the encoder word.
-pub(crate) const CODEWORD_INTEGER_BITS: u32 = 47;
+pub(crate) const CODEWORD_INTEGER_BITS: u32 = 42;
 /// Exclusive upper bound of the 32-bit rejection field of the encoder word.
-pub(crate) const REJECTION_THRESHOLD: u32 = 49_798;
+pub(crate) const REJECTION_THRESHOLD: u32 = 60_188;
 
-/// Wire length of a signature: a 4-byte counter, then the salt, 7 values for each layer, and one
-/// sibling for each level of the initial owner tree and of the bucket tree.
+/// Wire length of a signature: a 4-byte counter, the salt, and for each of the two coordinates,
+/// 6 values for each layer plus one sibling for each level of the initial owner tree and of the
+/// bucket tree.
 pub const SIGNATURE_LEN: usize = 4 + VALUE_LEN
-    * (1 + LAYER_COUNT * (1 + OWNER_TREE_HEIGHT) + INITIAL_OWNER_TREE_HEIGHT + BUCKET_TREE_HEIGHT);
+    * (1 + COORDINATE_COUNT
+        * (LAYER_COUNT * (1 + OWNER_TREE_HEIGHT) + INITIAL_OWNER_TREE_HEIGHT + BUCKET_TREE_HEIGHT));
 
 const _: () = {
-    assert!(CODEWORD_SPACE == (CODEWORD_COUNT as u64).pow(LAYER_COUNT as u32));
+    assert!(CODEWORD_SPACE == (CODEWORD_COUNT as u64).pow((COORDINATE_COUNT * LAYER_COUNT) as u32));
     assert!(CODEWORD_SPACE < 1 << CODEWORD_INTEGER_BITS);
-    assert!(SIGNATURE_LEN == 1332);
+    assert!(SIGNATURE_LEN == 1716);
 };
 
 pub(crate) type Value = [u8; VALUE_LEN];
@@ -64,18 +71,18 @@ impl Codeword {
     /// Depth 0 has no node chain.
     pub(crate) fn sibling_step(self, depth: usize) -> bool {
         debug_assert!((1..OWNER_TREE_HEIGHT).contains(&depth));
-        (self.0 >> (7 - depth)) & 1 == 1
+        (self.0 >> (OWNER_TREE_HEIGHT + 1 - depth)) & 1 == 1
     }
 }
 
-/// The 25 codewords in lexicographic order of the sibling steps at depths 1 to 5 followed by the
+/// The 11 codewords in lexicographic order of the sibling steps at depths 1 to 4 followed by the
 /// guard steps.
 pub(crate) const CODEWORD_TABLE: [Codeword; CODEWORD_COUNT] = build_codeword_table();
 
 const fn build_codeword_table() -> [Codeword; CODEWORD_COUNT] {
     let mut table = [Codeword(0); CODEWORD_COUNT];
     let mut count = 0;
-    // Bit 4 of `sibling_steps` is depth 1 and bit 0 is depth 5, so ascending order of
+    // Bit 3 of `sibling_steps` is depth 1 and bit 0 is depth 4, so ascending order of
     // `sibling_steps` is the lexicographic order.
     let mut sibling_steps = 0u8;
     while sibling_steps < 1 << (OWNER_TREE_HEIGHT - 1) {
@@ -93,7 +100,7 @@ const fn build_codeword_table() -> [Codeword; CODEWORD_COUNT] {
     table
 }
 
-/// A 1,332-byte BGS-CC-127 signature.
+/// A 1,716-byte BGS-CC-127 signature.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Signature([u8; SIGNATURE_LEN]);
 
@@ -128,7 +135,7 @@ mod tests {
     fn codeword_table_equals_the_verifier_constant() {
         // `CODEWORD_TABLE` of `src/BgsCc127Verifier.sol`; codeword 0 is the last byte.
         let verifier_constant =
-            hex::decode("00000000000000706864615854514c4945423834312c2925221c1915120d0a06")
+            hex::decode("000000000000000000000000000000000000000000302824211814110c090502")
                 .unwrap();
         for (index, codeword) in CODEWORD_TABLE.iter().enumerate() {
             assert_eq!(codeword.0, verifier_constant[31 - index]);

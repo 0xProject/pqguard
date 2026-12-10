@@ -82,7 +82,7 @@ contract PQGuardTest is SafeTestBase {
         bytes memory bumpData = abi.encodeCall(CallTarget.bump, ());
         bytes32 hReinstall = _txHash(safe13L1, address(target), 0, bumpData, Enum.Operation.Call);
         bytes memory ecdsaOnly = bytes.concat(_signEcdsa(wallets[0], hReinstall), _signEcdsa(wallets[1], hReinstall));
-        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureLength.selector, 130, 130 + 1332));
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureLength.selector, 130, 130 + 1716));
         _execSafeTx(safe13L1, address(target), 0, bumpData, Enum.Operation.Call, ecdsaOnly);
 
         ISafe safe13L2 = _deploySafeProxy("v130_proxy", v130SafeL2, ownerAddrs, 2, address(0), bytes32(uint256(2)));
@@ -539,7 +539,7 @@ contract PQGuardTest is SafeTestBase {
             bytes.concat(_signContractHeader(wallets[0].addr, 130), _signEcdsa(wallets[1], h), abi.encode(uint256(0)));
 
         // Safe accepts v == 0 via the 7702 delegate, but PQGuard still demands wallets[0]'s PQ signature
-        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureLength.selector, 162, 162 + 1332));
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureLength.selector, 162, 162 + 1716));
         _execSafeTx(safe15, address(target), 0, data, Enum.Operation.Call, sigs);
     }
 
@@ -645,7 +645,7 @@ contract PQGuardTest is SafeTestBase {
         guard15.setRoot(wallets[0].addr, bytes16(keccak256("pq-erc1271")), 1);
         bytes32 msgHash = SafeLib.getMessageHash(safe15, abi.encode(keccak256("other-digest")));
         bytes memory ecdsaOnly = bytes.concat(_signEcdsa(wallets[0], msgHash), _signEcdsa(wallets[1], msgHash));
-        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureLength.selector, 130, 130 + 1332));
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureLength.selector, 130, 130 + 1716));
         ISignatureValidator(address(safe15)).isValidSignature(keccak256("other-digest"), ecdsaOnly);
 
         // Legacy isValidSignature(bytes,bytes) must NOT exist on v1.5.0

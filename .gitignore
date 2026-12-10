@@ -3,6 +3,7 @@ cache/
 out/
 target/
 signer/target/
+__pycache__/
 
 # Commonly ignored directories
 .logs/

@@ -20,8 +20,10 @@ pub enum SignerError {
     #[error("self-check failed after signing: generated signature did not verify")]
     SelfCheckFailed,
 
-    #[error("recomputed bucket {bucket} root does not match cached bucket root")]
-    BucketRootMismatch { bucket: u16 },
+    #[error(
+        "recomputed coordinate {coord} bucket {bucket} root does not match cached bucket root"
+    )]
+    BucketRootMismatch { coord: u8, bucket: u16 },
 
     #[error(
         "computed root 0x{} does not match expected root 0x{}",

@@ -193,8 +193,22 @@ fn signatures(
         ));
     }
 
-    // One changed bit in the counter, the salt, a guard value, siblings of each tree.
-    for offset in [0, 3, 4, 20, 132, 1139, 1140, 1172, SIGNATURE_LEN - 1] {
+    // One changed bit in the counter, the salt, a guard value, and siblings of each tree in both
+    // coordinates.
+    for offset in [
+        0,
+        3,
+        4,
+        20,
+        116,
+        595,
+        596,
+        692,
+        868,
+        1444,
+        1540,
+        SIGNATURE_LEN - 1,
+    ] {
         let mut changed = bytes.to_vec();
         changed[offset] ^= 1;
         assert!(

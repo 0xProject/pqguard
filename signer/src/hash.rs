@@ -11,8 +11,8 @@ use alloy_primitives::{keccak256, Keccak256, B256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::params::{
-    PublicSeed, Root, Value, BUCKET_COUNT, GUARD_CHAIN_STEPS, INITIAL_OWNER_COUNT, LAYER_COUNT,
-    LEAF_COUNT, PUBLIC_SEED_LEN, VALUE_LEN,
+    PublicSeed, Root, Value, BUCKET_COUNT, COORDINATE_COUNT, GUARD_CHAIN_STEPS,
+    INITIAL_OWNER_COUNT, LAYER_COUNT, LEAF_COUNT, PUBLIC_SEED_LEN, VALUE_LEN,
 };
 
 const TAG_GUARD_SECRET: u8 = 0x01;
@@ -33,63 +33,99 @@ pub(crate) fn keccak256_into(input: &[u8], output: &mut [u8; 32]) {
     hasher.finalize_into(output);
 }
 
-/// `bucket (10) || layer (4) || owner (6)`, the leading fields of every position inside one
-/// owner tree.
-fn owner_tree_bits(bucket: u16, layer: u8, owner: u8) -> u32 {
+/// `coord (1) || bucket (11) || layer (3) || owner (6)`, the leading 21 bits of every position
+/// inside one owner tree.
+fn owner_tree_bits(coord: u8, bucket: u16, layer: u8, owner: u8) -> u32 {
+    debug_assert!((coord as usize) < COORDINATE_COUNT);
     debug_assert!((bucket as usize) < BUCKET_COUNT);
     debug_assert!((layer as usize) < LAYER_COUNT);
-    debug_assert!((owner as usize) < LEAF_COUNT);
-    (bucket as u32) << 10 | (layer as u32) << 6 | owner as u32
+    debug_assert!(
+        (owner as usize)
+            < if layer == 0 {
+                INITIAL_OWNER_COUNT
+            } else {
+                LEAF_COUNT
+            }
+    );
+    (coord as u32) << 20 | (bucket as u32) << 9 | (layer as u32) << 6 | owner as u32
 }
 
 /// Position of the hash that derives the guard chain starts of the leaves `2 * leaf_pair` and
-/// `2 * leaf_pair + 1`: `bucket (10) || layer (4) || owner (6) || leaf_pair (5) || zero (7)`.
-pub(crate) fn guard_secret_position(bucket: u16, layer: u8, owner: u8, leaf_pair: u8) -> u32 {
+/// `2 * leaf_pair + 1`: `coord (1) || bucket (11) || layer (3) || owner (6) || leaf_pair (4)
+/// || zero (7)`.
+pub(crate) fn guard_secret_position(
+    coord: u8,
+    bucket: u16,
+    layer: u8,
+    owner: u8,
+    leaf_pair: u8,
+) -> u32 {
     debug_assert!((leaf_pair as usize) < LEAF_COUNT / 2);
-    owner_tree_bits(bucket, layer, owner) << 12 | (leaf_pair as u32) << 7
+    owner_tree_bits(coord, bucket, layer, owner) << 11 | (leaf_pair as u32) << 7
 }
 
 /// Position of the chain step that produces state `step` of the guard chain of `leaf`.
-pub(crate) fn guard_chain_position(bucket: u16, layer: u8, owner: u8, leaf: u8, step: u8) -> u32 {
+pub(crate) fn guard_chain_position(
+    coord: u8,
+    bucket: u16,
+    layer: u8,
+    owner: u8,
+    leaf: u8,
+    step: u8,
+) -> u32 {
     debug_assert!((leaf as usize) < LEAF_COUNT);
     debug_assert!((1..=GUARD_CHAIN_STEPS).contains(&step));
-    owner_tree_bits(bucket, layer, owner) << 12 | (leaf as u32) << 4 | (step as u32) << 2
+    owner_tree_bits(coord, bucket, layer, owner) << 11 | (leaf as u32) << 4 | (step as u32) << 2
 }
 
 /// Position of the node chain step of the owner tree node with heap index `heap_index`, which
-/// is `2^(depth + 1) + index` for the node at `index` of `depth` (1 to 5).
-pub(crate) fn node_chain_position(bucket: u16, layer: u8, owner: u8, heap_index: u8) -> u32 {
+/// is `2^(depth + 1) + index` for the node at `index` of `depth` (1 to 4).
+pub(crate) fn node_chain_position(
+    coord: u8,
+    bucket: u16,
+    layer: u8,
+    owner: u8,
+    heap_index: u8,
+) -> u32 {
     debug_assert!((4..2 * LEAF_COUNT as u8).contains(&heap_index));
-    owner_tree_bits(bucket, layer, owner) << 12 | 1 << 11 | (heap_index as u32) << 4 | 1 << 2
+    owner_tree_bits(coord, bucket, layer, owner) << 11 | 1 << 10 | (heap_index as u32) << 4 | 1 << 2
 }
 
 /// Position of the node combine that produces `leaf` of an owner tree from its guard chain end
 /// and the root of owner tree `leaf` in the next layer.
-pub(crate) fn owner_leaf_position(bucket: u16, layer: u8, owner: u8, leaf: u8) -> u32 {
+pub(crate) fn owner_leaf_position(coord: u8, bucket: u16, layer: u8, owner: u8, leaf: u8) -> u32 {
     debug_assert!((leaf as usize) < LEAF_COUNT);
-    owner_tree_bits(bucket, layer, owner) << 10 | (leaf as u32) << 4
+    owner_tree_bits(coord, bucket, layer, owner) << 8 | (leaf as u32) << 3
 }
 
 /// Position of the node combine that produces the inner owner tree node with heap index
 /// `parent` (1 is the root).
-pub(crate) fn owner_node_position(bucket: u16, layer: u8, owner: u8, parent: u8) -> u32 {
+pub(crate) fn owner_node_position(coord: u8, bucket: u16, layer: u8, owner: u8, parent: u8) -> u32 {
     debug_assert!((1..LEAF_COUNT as u8).contains(&parent));
-    1 << 30 | owner_tree_bits(bucket, layer, owner) << 10 | (parent as u32) << 4
+    1 << 29 | owner_tree_bits(coord, bucket, layer, owner) << 8 | (parent as u32) << 3
 }
 
 /// Position of the node combine that produces the initial owner tree node with heap index
 /// `parent` (1 is the bucket root).
-pub(crate) fn initial_owner_node_position(bucket: u16, parent: u8) -> u32 {
+pub(crate) fn initial_owner_node_position(coord: u8, bucket: u16, parent: u8) -> u32 {
+    debug_assert!((coord as usize) < COORDINATE_COUNT);
     debug_assert!((bucket as usize) < BUCKET_COUNT);
     debug_assert!((1..INITIAL_OWNER_COUNT as u8).contains(&parent));
-    2 << 30 | (bucket as u32) << 20 | (parent as u32) << 18
+    2 << 29 | (coord as u32) << 28 | (bucket as u32) << 17 | (parent as u32) << 11
 }
 
-/// Position of the node combine that produces the bucket tree node with heap index `parent`
-/// (1 is the root of the key).
-pub(crate) fn bucket_node_position(parent: u16) -> u32 {
+/// Position of the node combine that produces the bucket tree node of coordinate `coord` with
+/// heap index `parent` (1 is the coordinate root).
+pub(crate) fn bucket_node_position(coord: u8, parent: u16) -> u32 {
+    debug_assert!((coord as usize) < COORDINATE_COUNT);
     debug_assert!((1..BUCKET_COUNT as u16).contains(&parent));
-    3 << 30 | (parent as u32) << 20
+    3 << 29 | (coord as u32) << 28 | (parent as u32) << 17
+}
+
+/// Position of the node combine that produces the key root from coordinate 0 (left) and
+/// coordinate 1 (right).
+pub(crate) fn key_root_position() -> u32 {
+    4 << 29
 }
 
 /// Input and output buffers of the chain step and node combine hashes of one key.
@@ -271,55 +307,66 @@ mod tests {
 
     #[test]
     fn positions_place_each_field_at_its_bits() {
-        let position = guard_secret_position(1023, 9, 63, 31);
-        assert_eq!(position >> 22, 1023);
-        assert_eq!((position >> 18) & 0xf, 9);
-        assert_eq!((position >> 12) & 0x3f, 63);
-        assert_eq!((position >> 7) & 0x1f, 31);
+        // coord (1) || bucket (11) || layer (3) || owner (6) || leaf_pair (4) || zero (7)
+        let position = guard_secret_position(1, 2047, 0, 63, 15);
+        assert_eq!(position >> 31, 1);
+        assert_eq!((position >> 20) & 0x7ff, 2047);
+        assert_eq!((position >> 17) & 0x7, 0);
+        assert_eq!((position >> 11) & 0x3f, 63);
+        assert_eq!((position >> 7) & 0xf, 15);
         assert_eq!(position & 0x7f, 0);
 
-        // bucket (10) || layer (4) || owner (6) || chain (1) || node (7) || step (2) || zero (2)
-        let position = guard_chain_position(1023, 9, 63, 63, 2);
-        assert_eq!(position >> 22, 1023);
-        assert_eq!((position >> 18) & 0xf, 9);
-        assert_eq!((position >> 12) & 0x3f, 63);
-        assert_eq!((position >> 11) & 1, 0);
-        assert_eq!((position >> 4) & 0x7f, 63);
+        // coord (1) || bucket (11) || layer (3) || owner (6) || chain (1) || node (6)
+        // || step (2) || zero (2)
+        let position = guard_chain_position(1, 2047, 5, 31, 31, 2);
+        assert_eq!(position >> 31, 1);
+        assert_eq!((position >> 20) & 0x7ff, 2047);
+        assert_eq!((position >> 17) & 0x7, 5);
+        assert_eq!((position >> 11) & 0x3f, 31);
+        assert_eq!((position >> 10) & 1, 0);
+        assert_eq!((position >> 4) & 0x3f, 31);
         assert_eq!((position >> 2) & 3, 2);
         assert_eq!(position & 3, 0);
 
-        let position = node_chain_position(1023, 9, 63, 127);
-        assert_eq!(position >> 12, 1023 << 10 | 9 << 6 | 63);
-        assert_eq!((position >> 11) & 1, 1);
-        assert_eq!((position >> 4) & 0x7f, 127);
+        let position = node_chain_position(1, 2047, 0, 63, 63);
+        assert_eq!(position >> 11, 1 << 20 | 2047 << 9 | 63);
+        assert_eq!((position >> 10) & 1, 1);
+        assert_eq!((position >> 4) & 0x3f, 63);
         assert_eq!((position >> 2) & 3, 1);
         assert_eq!(position & 3, 0);
 
-        // tree (2) || bucket (10) || layer (4) || owner (6) || leaf or parent (6) || zero (4)
+        // tree (3) || coord (1) || bucket (11) || layer (3) || owner (6) || leaf or parent (5)
+        // || zero (3)
         for (position, tree) in [
-            (owner_leaf_position(1023, 9, 63, 63), 0),
-            (owner_node_position(1023, 9, 63, 63), 1),
+            (owner_leaf_position(1, 2047, 5, 31, 31), 0),
+            (owner_node_position(1, 2047, 5, 31, 31), 1),
         ] {
-            assert_eq!(position >> 30, tree);
-            assert_eq!((position >> 20) & 0x3ff, 1023);
-            assert_eq!((position >> 16) & 0xf, 9);
-            assert_eq!((position >> 10) & 0x3f, 63);
-            assert_eq!((position >> 4) & 0x3f, 63);
-            assert_eq!(position & 0xf, 0);
+            assert_eq!(position >> 29, tree);
+            assert_eq!((position >> 28) & 1, 1);
+            assert_eq!((position >> 17) & 0x7ff, 2047);
+            assert_eq!((position >> 14) & 0x7, 5);
+            assert_eq!((position >> 8) & 0x3f, 31);
+            assert_eq!((position >> 3) & 0x1f, 31);
+            assert_eq!(position & 0x7, 0);
         }
 
-        // tree (2) || bucket (10) || parent (2) || zero (18)
-        let position = initial_owner_node_position(1023, 3);
-        assert_eq!(position >> 30, 2);
-        assert_eq!((position >> 20) & 0x3ff, 1023);
-        assert_eq!((position >> 18) & 3, 3);
-        assert_eq!(position & 0x3ffff, 0);
+        // tree (3) || coord (1) || bucket (11) || parent (6) || zero (11)
+        let position = initial_owner_node_position(1, 2047, 63);
+        assert_eq!(position >> 29, 2);
+        assert_eq!((position >> 28) & 1, 1);
+        assert_eq!((position >> 17) & 0x7ff, 2047);
+        assert_eq!((position >> 11) & 0x3f, 63);
+        assert_eq!(position & 0x7ff, 0);
 
-        // tree (2) || parent (10) || zero (20)
-        let position = bucket_node_position(1023);
-        assert_eq!(position >> 30, 3);
-        assert_eq!((position >> 20) & 0x3ff, 1023);
-        assert_eq!(position & 0xfffff, 0);
+        // tree (3) || coord (1) || parent (11) || zero (17)
+        let position = bucket_node_position(1, 2047);
+        assert_eq!(position >> 29, 3);
+        assert_eq!((position >> 28) & 1, 1);
+        assert_eq!((position >> 17) & 0x7ff, 2047);
+        assert_eq!(position & 0x1ffff, 0);
+
+        // tree (3) || zero (29)
+        assert_eq!(key_root_position(), 0x8000_0000);
     }
 
     #[test]

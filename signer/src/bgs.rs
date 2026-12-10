@@ -12,14 +12,14 @@ use crate::context::{KeySecrets, SigningContext};
 use crate::error::SignerError;
 use crate::hash::{
     bucket_node_position, compress_message, guard_chain_position, guard_secret_position,
-    initial_owner_node_position, message_salt, node_chain_position, owner_leaf_position,
-    owner_node_position, EncoderHasher, GuardSecretHasher, TreeHasher,
+    initial_owner_node_position, key_root_position, message_salt, node_chain_position,
+    owner_leaf_position, owner_node_position, EncoderHasher, GuardSecretHasher, TreeHasher,
 };
 use crate::params::{
     Codeword, PublicSeed, Root, Signature, Value, BUCKET_COUNT, BUCKET_TREE_HEIGHT, CODEWORD_COUNT,
-    CODEWORD_INTEGER_BITS, CODEWORD_SPACE, CODEWORD_TABLE, GUARD_CHAIN_STEPS, INITIAL_OWNER_COUNT,
-    INITIAL_OWNER_TREE_HEIGHT, LAYER_COUNT, LEAF_COUNT, OWNER_TREE_HEIGHT, REJECTION_THRESHOLD,
-    SIGNATURE_LEN, VALUE_LEN,
+    CODEWORD_INTEGER_BITS, CODEWORD_SPACE, CODEWORD_TABLE, COORDINATE_COUNT, GUARD_CHAIN_STEPS,
+    INITIAL_OWNER_COUNT, INITIAL_OWNER_TREE_HEIGHT, LAYER_COUNT, LEAF_COUNT, OWNER_TREE_HEIGHT,
+    REJECTION_THRESHOLD, SIGNATURE_LEN, TOTAL_BUCKET_COUNT, VALUE_LEN,
 };
 
 const COUNTER_BLOCK_SIZE: u64 = 1 << 16;
@@ -27,9 +27,9 @@ const COUNTER_BLOCK_COUNT: u64 = (1 << 32) / COUNTER_BLOCK_SIZE;
 /// A search thread looks for a result from a lower block once every this many counters.
 const COUNTER_POLL_INTERVAL: u64 = 1 << 12;
 
-/// The path that one encoder word selects through one bucket.
+/// The path that one encoder word selects through one coordinate's bucket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Selection {
+struct CoordinateSelection {
     bucket: u16,
     /// Owner tree of layer 0.
     initial_owner: u8,
@@ -38,7 +38,7 @@ struct Selection {
     codewords: [Codeword; LAYER_COUNT],
 }
 
-impl Selection {
+impl CoordinateSelection {
     /// The owner tree of `layer`: the leaf index of the layer before it.
     fn owner(&self, layer: usize) -> u8 {
         match layer {
@@ -46,6 +46,12 @@ impl Selection {
             _ => self.leaves[layer - 1],
         }
     }
+}
+
+/// The paths that one encoder word selects across both coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Selection {
+    coordinates: [CoordinateSelection; COORDINATE_COUNT],
 }
 
 /// Reads the fields of an encoder word. Returns `None` when the word fails a rejection check.
@@ -61,27 +67,33 @@ fn decode_selection(encoder_word: &[u8; 32]) -> Option<Selection> {
         (word >> lowest_bit).as_limbs()[0] & ((1 << width) - 1)
     };
 
-    let mut codeword_integer = field(105, CODEWORD_INTEGER_BITS);
+    let mut codeword_integer = field(88, CODEWORD_INTEGER_BITS);
     if codeword_integer >= CODEWORD_SPACE {
         return None;
     }
-    let mut codewords = [CODEWORD_TABLE[0]; LAYER_COUNT];
-    for codeword in &mut codewords {
-        *codeword = CODEWORD_TABLE[(codeword_integer % CODEWORD_COUNT as u64) as usize];
-        codeword_integer /= CODEWORD_COUNT as u64;
+
+    let mut coordinates = [CoordinateSelection {
+        bucket: 0,
+        initial_owner: 0,
+        leaves: [0; LAYER_COUNT],
+        codewords: [CODEWORD_TABLE[0]; LAYER_COUNT],
+    }; COORDINATE_COUNT];
+
+    for (coord, selection) in coordinates.iter_mut().enumerate() {
+        for codeword in &mut selection.codewords {
+            *codeword = CODEWORD_TABLE[(codeword_integer % CODEWORD_COUNT as u64) as usize];
+            codeword_integer /= CODEWORD_COUNT as u64;
+        }
+        // Coordinate 0 occupies bits 223..177; coordinate 1 occupies bits 176..130 (47 bits lower).
+        let shift = 47 * coord;
+        selection.bucket = field(213 - shift, 11) as u16;
+        selection.initial_owner = field(207 - shift, 6) as u8;
+        for (layer, leaf) in selection.leaves.iter_mut().enumerate() {
+            *leaf = field(202 - shift - 5 * layer, 5) as u8;
+        }
     }
 
-    let mut leaves = [0u8; LAYER_COUNT];
-    for (layer, leaf) in leaves.iter_mut().enumerate() {
-        *leaf = field(206 - 6 * layer, 6) as u8;
-    }
-
-    Some(Selection {
-        bucket: field(214, 10) as u16,
-        initial_owner: field(212, 2) as u8,
-        leaves,
-        codewords,
-    })
+    Some(Selection { coordinates })
 }
 
 /// Finds the lowest counter whose encoder word passes both rejection checks.
@@ -153,7 +165,7 @@ fn select_value(if_false: &Value, if_true: &Value, choice: bool) -> Value {
     selected
 }
 
-/// The leaf and codeword of one layer of a `Selection`.
+/// The leaf and codeword of one layer of a `CoordinateSelection`.
 #[derive(Clone, Copy)]
 struct Reveal {
     leaf: u8,
@@ -164,7 +176,7 @@ struct Reveal {
 #[derive(Default, Zeroize, ZeroizeOnDrop)]
 struct OwnerWitness {
     guard: Value,
-    /// Siblings at depths 5 down to 0, the order of the signature.
+    /// Siblings at depths 4 down to 0, the order of the signature.
     siblings: [Value; OWNER_TREE_HEIGHT],
 }
 
@@ -216,13 +228,16 @@ impl OwnerTreeBuilder {
         builder
     }
 
-    /// Builds owner tree `owner` of `layer` in `bucket` and writes its root to `root`.
+    /// Builds owner tree `owner` of `layer` in `bucket` of coordinate `coord` and writes its root
+    /// to `root`.
     ///
     /// `next_layer_roots` holds the owner tree roots of the next layer and is `None` for the
     /// last layer. With `reveal`, returns the values that a signature reveals for that leaf and
     /// codeword.
+    #[allow(clippy::too_many_arguments)]
     fn build(
         &mut self,
+        coord: u8,
         bucket: u16,
         layer: u8,
         owner: u8,
@@ -233,15 +248,15 @@ impl OwnerTreeBuilder {
         let mut witness = reveal.map(|_| OwnerWitness::default());
 
         for leaf_pair in 0..LEAF_COUNT as u8 / 2 {
-            let chain_starts = self
-                .guard_hasher
-                .guard_chain_starts(guard_secret_position(bucket, layer, owner, leaf_pair));
+            let chain_starts = self.guard_hasher.guard_chain_starts(guard_secret_position(
+                coord, bucket, layer, owner, leaf_pair,
+            ));
             for (leaf, chain_start) in (2 * leaf_pair..).zip(chain_starts.chunks_exact(VALUE_LEN)) {
                 self.guard_chain[0].copy_from_slice(chain_start);
                 for step in 1..=GUARD_CHAIN_STEPS {
                     self.guard_chain[step as usize] = self.guard_chain[step as usize - 1];
                     self.tree_hasher.chain_step(
-                        guard_chain_position(bucket, layer, owner, leaf, step),
+                        guard_chain_position(coord, bucket, layer, owner, leaf, step),
                         &mut self.guard_chain[step as usize],
                     );
                 }
@@ -251,7 +266,7 @@ impl OwnerTreeBuilder {
                     None => &[0u8; VALUE_LEN],
                 };
                 self.nodes[leaf as usize] = *self.tree_hasher.combine(
-                    owner_leaf_position(bucket, layer, owner, leaf),
+                    owner_leaf_position(coord, bucket, layer, owner, leaf),
                     &self.guard_chain[GUARD_CHAIN_STEPS as usize],
                     next_root,
                 );
@@ -279,7 +294,13 @@ impl OwnerTreeBuilder {
                 }
                 for index in 0..node_count {
                     self.tree_hasher.chain_step(
-                        node_chain_position(bucket, layer, owner, (node_count + index) as u8),
+                        node_chain_position(
+                            coord,
+                            bucket,
+                            layer,
+                            owner,
+                            (node_count + index) as u8,
+                        ),
                         &mut self.nodes[index],
                     );
                 }
@@ -303,6 +324,7 @@ impl OwnerTreeBuilder {
             for parent_index in 0..node_count / 2 {
                 self.nodes[parent_index] = *self.tree_hasher.combine(
                     owner_node_position(
+                        coord,
                         bucket,
                         layer,
                         owner,
@@ -321,13 +343,15 @@ impl OwnerTreeBuilder {
 
 /// Builds all owner trees of `layer` in parallel and writes their roots to `roots`. Returns the
 /// revealed values of the owner tree that `selection` passes through.
+#[allow(clippy::too_many_arguments)]
 fn build_layer(
     secrets: &KeySecrets,
     public_seed: &PublicSeed,
+    coord: u8,
     bucket: u16,
     layer: usize,
     next_layer_roots: Option<&[Value; LEAF_COUNT]>,
-    selection: Option<&Selection>,
+    selection: Option<&CoordinateSelection>,
     roots: &mut [Value],
 ) -> Option<OwnerWitness> {
     roots
@@ -343,6 +367,7 @@ fn build_layer(
                         codeword: selection.codewords[layer],
                     });
                 builder.build(
+                    coord,
                     bucket,
                     layer as u8,
                     owner as u8,
@@ -355,13 +380,14 @@ fn build_layer(
         .reduce(|| None, Option::or)
 }
 
-/// Builds `bucket`. Returns its root and, when `selection` is given, the values that the
-/// signature for `selection` reveals from the bucket.
+/// Builds `bucket` of coordinate `coord`. Returns its root and, when `selection` is given, the
+/// values that the signature for `selection` reveals from the bucket.
 fn build_bucket(
     secrets: &KeySecrets,
     public_seed: &PublicSeed,
+    coord: u8,
     bucket: u16,
-    selection: Option<&Selection>,
+    selection: Option<&CoordinateSelection>,
 ) -> (Value, Option<BucketWitness>) {
     let mut witness = selection.map(|_| BucketWitness::default());
 
@@ -372,6 +398,7 @@ fn build_bucket(
         let layer_witness = build_layer(
             secrets,
             public_seed,
+            coord,
             bucket,
             layer,
             (layer + 1 < LAYER_COUNT).then_some(&*next_layer_roots),
@@ -384,68 +411,76 @@ fn build_bucket(
         std::mem::swap(&mut next_layer_roots, &mut layer_roots);
     }
 
-    let mut initial_roots = Zeroizing::new([[0u8; VALUE_LEN]; INITIAL_OWNER_COUNT]);
+    let mut level = Zeroizing::new([[0u8; VALUE_LEN]; INITIAL_OWNER_COUNT]);
     let layer_witness = build_layer(
         secrets,
         public_seed,
+        coord,
         bucket,
         0,
         Some(&*next_layer_roots),
         selection,
-        initial_roots.as_mut_slice(),
+        level.as_mut_slice(),
     );
+    if let (Some(witness), Some(layer_witness)) = (&mut witness, layer_witness) {
+        witness.layers[0] = layer_witness;
+    }
 
-    // The initial owner tree: nodes 2 and 3 are the parents of the 4 roots, node 1 is the
-    // bucket root.
+    // Climb the height-6 initial owner tree in place; `level[0]` ends as the bucket root.
     let mut hasher = TreeHasher::new(public_seed);
-    let mut parents = Zeroizing::new([[0u8; VALUE_LEN]; 2]);
-    for (index, parent) in parents.iter_mut().enumerate() {
-        *parent = *hasher.combine(
-            initial_owner_node_position(bucket, 2 + index as u8),
-            &initial_roots[2 * index],
-            &initial_roots[2 * index + 1],
-        );
-    }
-    let bucket_root = *hasher.combine(
-        initial_owner_node_position(bucket, 1),
-        &parents[0],
-        &parents[1],
-    );
-
-    if let (Some(witness), Some(selection)) = (&mut witness, selection) {
-        if let Some(layer_witness) = layer_witness {
-            witness.layers[0] = layer_witness;
+    let mut owner_index = selection.map(|selection| selection.initial_owner as usize);
+    for height in 0..INITIAL_OWNER_TREE_HEIGHT {
+        let parent_count = INITIAL_OWNER_COUNT >> (height + 1);
+        if let (Some(witness), Some(index)) = (&mut witness, owner_index.as_mut()) {
+            witness.initial_owner_siblings[height] = level[*index ^ 1];
+            *index >>= 1;
         }
-        let owner = selection.initial_owner as usize;
-        witness.initial_owner_siblings = [initial_roots[owner ^ 1], parents[(owner >> 1) ^ 1]];
+        for parent_index in 0..parent_count {
+            level[parent_index] = *hasher.combine(
+                initial_owner_node_position(coord, bucket, (parent_count + parent_index) as u8),
+                &level[2 * parent_index],
+                &level[2 * parent_index + 1],
+            );
+        }
     }
-    (bucket_root, witness)
+
+    (level[0], witness)
 }
 
-/// Builds the roots of all buckets of a key. This is the whole cost of key generation.
+/// Builds the roots of all 4,096 buckets of a key (coordinate 0 buckets `0..2047` followed by
+/// coordinate 1 buckets `0..2047`). This is the whole cost of key generation.
 pub(crate) fn build_all_bucket_roots(
     secrets: &KeySecrets,
     public_seed: &PublicSeed,
-) -> Box<[Value; BUCKET_COUNT]> {
-    let roots: Vec<Value> = (0..BUCKET_COUNT as u16)
+) -> Box<[Value; TOTAL_BUCKET_COUNT]> {
+    let roots: Vec<Value> = (0..TOTAL_BUCKET_COUNT)
         .into_par_iter()
-        .map(|bucket| build_bucket(secrets, public_seed, bucket, None).0)
+        .map(|flat_index| {
+            let coord = (flat_index / BUCKET_COUNT) as u8;
+            let bucket = (flat_index % BUCKET_COUNT) as u16;
+            build_bucket(secrets, public_seed, coord, bucket, None).0
+        })
         .collect();
     roots
         .into_boxed_slice()
         .try_into()
-        .expect("one root for each bucket")
+        .expect("one root for each bucket of each coordinate")
 }
 
-/// Returns the nodes of the bucket tree by heap index: node 1 is the root of the key, and node
-/// `BUCKET_COUNT + bucket` is the root of `bucket`. Node 0 is unused.
-fn bucket_tree(public_seed: &PublicSeed, bucket_roots: &[Value; BUCKET_COUNT]) -> Vec<Value> {
+/// Returns the nodes of coordinate `coord`'s bucket tree by heap index: node 1 is the coordinate
+/// root, and node `BUCKET_COUNT + bucket` is the root of `bucket`. Node 0 is unused.
+fn coordinate_bucket_tree(
+    public_seed: &PublicSeed,
+    coord: u8,
+    bucket_roots: &[Value],
+) -> Vec<Value> {
+    debug_assert_eq!(bucket_roots.len(), BUCKET_COUNT);
     let mut hasher = TreeHasher::new(public_seed);
     let mut nodes = vec![[0u8; VALUE_LEN]; 2 * BUCKET_COUNT];
     nodes[BUCKET_COUNT..].copy_from_slice(bucket_roots);
     for parent in (1..BUCKET_COUNT).rev() {
         nodes[parent] = *hasher.combine(
-            bucket_node_position(parent as u16),
+            bucket_node_position(coord, parent as u16),
             &nodes[2 * parent],
             &nodes[2 * parent + 1],
         );
@@ -453,52 +488,84 @@ fn bucket_tree(public_seed: &PublicSeed, bucket_roots: &[Value; BUCKET_COUNT]) -
     nodes
 }
 
-pub(crate) fn bucket_tree_root(
+fn combine_coordinate_roots(
     public_seed: &PublicSeed,
-    bucket_roots: &[Value; BUCKET_COUNT],
+    coord0_root: &Value,
+    coord1_root: &Value,
 ) -> Root {
-    bucket_tree(public_seed, bucket_roots)[1]
+    let mut hasher = TreeHasher::new(public_seed);
+    *hasher.combine(key_root_position(), coord0_root, coord1_root)
 }
 
-/// Signs `digest`. Rebuilds only the selected bucket and verifies the signature before
+pub(crate) fn bucket_tree_root(
+    public_seed: &PublicSeed,
+    bucket_roots: &[Value; TOTAL_BUCKET_COUNT],
+) -> Root {
+    let coord0_root = coordinate_bucket_tree(public_seed, 0, &bucket_roots[..BUCKET_COUNT])[1];
+    let coord1_root = coordinate_bucket_tree(public_seed, 1, &bucket_roots[BUCKET_COUNT..])[1];
+    combine_coordinate_roots(public_seed, &coord0_root, &coord1_root)
+}
+
+/// Signs `digest`. Rebuilds only the two selected buckets and verifies the signature before
 /// returning it.
 pub(crate) fn sign(
     secrets: &KeySecrets,
     context: &SigningContext,
-    bucket_roots: &[Value; BUCKET_COUNT],
+    bucket_roots: &[Value; TOTAL_BUCKET_COUNT],
     digest: &B256,
 ) -> Result<Signature, SignerError> {
     let public_seed = context.public_seed();
-    let bucket_tree = bucket_tree(&public_seed, bucket_roots);
-    let root = bucket_tree[1];
+    let coord_trees = [
+        coordinate_bucket_tree(&public_seed, 0, &bucket_roots[..BUCKET_COUNT]),
+        coordinate_bucket_tree(&public_seed, 1, &bucket_roots[BUCKET_COUNT..]),
+    ];
+    let root = combine_coordinate_roots(&public_seed, &coord_trees[0][1], &coord_trees[1][1]);
 
     let salt = message_salt(&public_seed, &secrets.salt_secret_key, &root, digest);
     let compressed_message = compress_message(&public_seed, &salt, &root, context.epoch(), digest);
     let (counter, selection) = search_counter(&public_seed, &compressed_message)?;
 
-    let (bucket_root, witness) =
-        build_bucket(secrets, &public_seed, selection.bucket, Some(&selection));
-    let witness = witness.expect("a selection was given");
-    // A mismatch means that `secrets` do not belong to `bucket_roots` or that the rebuild was
-    // corrupted. A signature made from such values would not verify and would still reveal
-    // tree values.
-    if !bool::from(bucket_root.ct_eq(&bucket_roots[selection.bucket as usize])) {
-        return Err(SignerError::BucketRootMismatch {
-            bucket: selection.bucket,
-        });
+    let mut witnesses: [BucketWitness; COORDINATE_COUNT] = Default::default();
+    for (coord, witness_slot) in witnesses.iter_mut().enumerate() {
+        let coord_selection = &selection.coordinates[coord];
+        let (bucket_root, witness) = build_bucket(
+            secrets,
+            &public_seed,
+            coord as u8,
+            coord_selection.bucket,
+            Some(coord_selection),
+        );
+        // A mismatch means that `secrets` do not belong to `bucket_roots` or that the rebuild was
+        // corrupted. A signature made from such values would not verify and would still reveal
+        // tree values.
+        let cached_root = &bucket_roots[coord * BUCKET_COUNT + coord_selection.bucket as usize];
+        if !bool::from(bucket_root.ct_eq(cached_root)) {
+            return Err(SignerError::BucketRootMismatch {
+                coord: coord as u8,
+                bucket: coord_selection.bucket,
+            });
+        }
+        *witness_slot = witness.expect("a selection was given");
     }
-
-    let bucket_leaf = BUCKET_COUNT + selection.bucket as usize;
-    let values = std::iter::once(&salt)
-        .chain(witness.values())
-        .chain((0..BUCKET_TREE_HEIGHT).map(|height| &bucket_tree[(bucket_leaf >> height) ^ 1]));
 
     // The bytes stay in wiped memory until the signature has verified.
     let mut bytes = Zeroizing::new([0u8; SIGNATURE_LEN]);
     bytes[..4].copy_from_slice(&counter.to_be_bytes());
-    for (field, value) in bytes[4..].chunks_exact_mut(VALUE_LEN).zip(values) {
-        field.copy_from_slice(value);
+    let mut fields = bytes[4..].chunks_exact_mut(VALUE_LEN);
+    fields.next().expect("salt slot").copy_from_slice(&salt);
+    for (coord, witness) in witnesses.iter().enumerate() {
+        let bucket_leaf = BUCKET_COUNT + selection.coordinates[coord].bucket as usize;
+        let coord_values = witness.values().chain(
+            (0..BUCKET_TREE_HEIGHT).map(|height| &coord_trees[coord][(bucket_leaf >> height) ^ 1]),
+        );
+        for value in coord_values {
+            fields
+                .next()
+                .expect("signature has a slot for each value")
+                .copy_from_slice(value);
+        }
     }
+    debug_assert!(fields.next().is_none());
 
     verify(&public_seed, &root, context.epoch(), digest, &bytes)
         .map_err(|_| SignerError::SelfCheckFailed)?;
@@ -539,11 +606,12 @@ fn combine_with_sibling<'a>(
     }
 }
 
-/// Computes the root of the selected bucket from the values that a signature reveals for it.
-/// `next_value` returns those values in signature order.
+/// Computes the root of the selected bucket of coordinate `coord` from the values that a
+/// signature reveals for it. `next_value` returns those values in signature order.
 fn bucket_root_from_revealed_values<'a>(
     hasher: &mut TreeHasher,
-    selection: &Selection,
+    coord: u8,
+    selection: &CoordinateSelection,
     mut next_value: impl FnMut() -> &'a Value,
 ) -> Value {
     let bucket = selection.bucket;
@@ -559,12 +627,12 @@ fn bucket_root_from_revealed_values<'a>(
         let mut guard = *next_value();
         for step in GUARD_CHAIN_STEPS - codeword.guard_steps() + 1..=GUARD_CHAIN_STEPS {
             hasher.chain_step(
-                guard_chain_position(bucket, layer, owner, leaf, step),
+                guard_chain_position(coord, bucket, layer, owner, leaf, step),
                 &mut guard,
             );
         }
         node = *hasher.combine(
-            owner_leaf_position(bucket, layer, owner, leaf),
+            owner_leaf_position(coord, bucket, layer, owner, leaf),
             &guard,
             &node,
         );
@@ -575,18 +643,24 @@ fn bucket_root_from_revealed_values<'a>(
             if depth >= 1 {
                 let node_count = 2 << depth;
                 hasher.chain_step(
-                    node_chain_position(bucket, layer, owner, (node_count + index) as u8),
+                    node_chain_position(coord, bucket, layer, owner, (node_count + index) as u8),
                     &mut node,
                 );
                 if codeword.sibling_step(depth) {
                     hasher.chain_step(
-                        node_chain_position(bucket, layer, owner, (node_count + (index ^ 1)) as u8),
+                        node_chain_position(
+                            coord,
+                            bucket,
+                            layer,
+                            owner,
+                            (node_count + (index ^ 1)) as u8,
+                        ),
                         &mut sibling,
                     );
                 }
             }
             let parent = (1 << depth) + (index >> 1);
-            let position = owner_node_position(bucket, layer, owner, parent as u8);
+            let position = owner_node_position(coord, bucket, layer, owner, parent as u8);
             node = *combine_with_sibling(hasher, position, index, &node, &sibling);
             index >>= 1;
         }
@@ -595,7 +669,7 @@ fn bucket_root_from_revealed_values<'a>(
     let mut index = selection.initial_owner as usize;
     for height in 0..INITIAL_OWNER_TREE_HEIGHT {
         let parent = (INITIAL_OWNER_COUNT >> (height + 1)) + (index >> 1);
-        let position = initial_owner_node_position(bucket, parent as u8);
+        let position = initial_owner_node_position(coord, bucket, parent as u8);
         node = *combine_with_sibling(hasher, position, index, &node, next_value());
         index >>= 1;
     }
@@ -624,16 +698,29 @@ fn verify(
     let selection = decode_selection(&encoder_word).ok_or(SignerError::InvalidSignature)?;
 
     let mut hasher = TreeHasher::new(public_seed);
-    let mut node = bucket_root_from_revealed_values(&mut hasher, &selection, &mut next_value);
-    let mut index = selection.bucket as usize;
-    for height in 0..BUCKET_TREE_HEIGHT {
-        let parent = (BUCKET_COUNT >> (height + 1)) + (index >> 1);
-        let position = bucket_node_position(parent as u16);
-        node = *combine_with_sibling(&mut hasher, position, index, &node, next_value());
-        index >>= 1;
+    let mut coord_roots = [[0u8; VALUE_LEN]; COORDINATE_COUNT];
+    for (coord, coord_root) in coord_roots.iter_mut().enumerate() {
+        let coord_selection = &selection.coordinates[coord];
+        let coord_u8 = coord as u8;
+        let mut node = bucket_root_from_revealed_values(
+            &mut hasher,
+            coord_u8,
+            coord_selection,
+            &mut next_value,
+        );
+        let mut index = coord_selection.bucket as usize;
+        for height in 0..BUCKET_TREE_HEIGHT {
+            let parent = (BUCKET_COUNT >> (height + 1)) + (index >> 1);
+            let position = bucket_node_position(coord_u8, parent as u16);
+            node = *combine_with_sibling(&mut hasher, position, index, &node, next_value());
+            index >>= 1;
+        }
+        *coord_root = node;
     }
+    debug_assert!(values.next().is_none());
 
-    if bool::from(node.ct_eq(root)) {
+    let computed_root = *hasher.combine(key_root_position(), &coord_roots[0], &coord_roots[1]);
+    if bool::from(computed_root.ct_eq(root)) {
         Ok(())
     } else {
         Err(SignerError::InvalidSignature)
@@ -649,15 +736,21 @@ mod tests {
 
     #[test]
     fn decode_selection_reads_each_field_and_rejects_at_both_bounds() {
-        let leaves = [1, 2, 3, 4, 5, 6, 7, 8, 9, 63];
+        let leaves0 = [1, 2, 3, 4, 5, 31];
+        let leaves1 = [30, 15, 7, 3, 1, 0];
         let encoder_word = |rejection_field: u32, codeword_integer: u64| -> [u8; 32] {
             let field = |value: u64, lowest_bit: usize| U256::from(value) << lowest_bit;
             let mut word = field(rejection_field as u64, 224)
-                | field(1023, 214)
-                | field(3, 212)
-                | field(codeword_integer, 105);
-            for (layer, &leaf) in leaves.iter().enumerate() {
-                word |= field(leaf as u64, 206 - 6 * layer);
+                | field(2047, 213)
+                | field(63, 207)
+                | field(1234, 166)
+                | field(42, 160)
+                | field(codeword_integer, 88);
+            for (layer, &leaf) in leaves0.iter().enumerate() {
+                word |= field(leaf as u64, 202 - 5 * layer);
+            }
+            for (layer, &leaf) in leaves1.iter().enumerate() {
+                word |= field(leaf as u64, 155 - 5 * layer);
             }
             word.to_be_bytes()
         };
@@ -668,17 +761,28 @@ mod tests {
         let selection =
             decode_selection(&encoder_word(REJECTION_THRESHOLD - 1, CODEWORD_SPACE - 1))
                 .expect("both fields are below their bounds");
-        assert_eq!(selection.bucket, 1023);
-        assert_eq!(selection.initial_owner, 3);
-        assert_eq!(selection.leaves, leaves);
-        assert_eq!(selection.codewords, [CODEWORD_TABLE[24]; LAYER_COUNT]);
-        assert_eq!(selection.owner(0), 3);
-        assert_eq!(selection.owner(9), 9);
+        let c0 = selection.coordinates[0];
+        let c1 = selection.coordinates[1];
+        assert_eq!(c0.bucket, 2047);
+        assert_eq!(c0.initial_owner, 63);
+        assert_eq!(c0.leaves, leaves0);
+        assert_eq!(c0.codewords, [CODEWORD_TABLE[10]; LAYER_COUNT]);
+        assert_eq!(c0.owner(0), 63);
+        assert_eq!(c0.owner(5), 5);
+        assert_eq!(c1.bucket, 1234);
+        assert_eq!(c1.initial_owner, 42);
+        assert_eq!(c1.leaves, leaves1);
+        assert_eq!(c1.codewords, [CODEWORD_TABLE[10]; LAYER_COUNT]);
+        assert_eq!(c1.owner(0), 42);
+        assert_eq!(c1.owner(5), 1);
 
-        // The lowest base-25 digit belongs to layer 0.
-        let selection = decode_selection(&encoder_word(0, 7)).unwrap();
-        assert_eq!(selection.codewords[0], CODEWORD_TABLE[7]);
-        assert_eq!(selection.codewords[1], CODEWORD_TABLE[0]);
+        // Base-11 digit 0 belongs to coordinate 0 layer 0; digit 6 belongs to coordinate 1 layer 0.
+        let cw = 7 + 9 * (CODEWORD_COUNT as u64).pow(LAYER_COUNT as u32);
+        let selection = decode_selection(&encoder_word(0, cw)).unwrap();
+        assert_eq!(selection.coordinates[0].codewords[0], CODEWORD_TABLE[7]);
+        assert_eq!(selection.coordinates[0].codewords[1], CODEWORD_TABLE[0]);
+        assert_eq!(selection.coordinates[1].codewords[0], CODEWORD_TABLE[9]);
+        assert_eq!(selection.coordinates[1].codewords[1], CODEWORD_TABLE[0]);
     }
 
     #[test]
@@ -719,28 +823,34 @@ mod tests {
         .unwrap();
         let secrets = MasterSeed::from_bytes([0x5a; 32]).derive_key_secrets(&context);
         let public_seed = context.public_seed();
-        let selection = Selection {
-            bucket: 1023,
-            initial_owner: 2,
-            leaves: [0, 63, 31, 32, 1, 62, 17, 46, 5, 58],
-            codewords: std::array::from_fn(|layer| CODEWORD_TABLE[(7 * layer) % CODEWORD_COUNT]),
-        };
 
-        let (root, witness) = build_bucket(&secrets, &public_seed, 1023, None);
-        assert!(witness.is_none());
-        let (root_with_selection, witness) =
-            build_bucket(&secrets, &public_seed, 1023, Some(&selection));
-        assert_eq!(root, root_with_selection);
+        for (coord, bucket, initial_owner) in [(0u8, 0u16, 0u8), (1u8, 2047u16, 63u8)] {
+            let selection = CoordinateSelection {
+                bucket,
+                initial_owner,
+                leaves: [0, 31, 15, 16, 1, 30],
+                codewords: std::array::from_fn(|layer| {
+                    CODEWORD_TABLE[(5 * layer) % CODEWORD_COUNT]
+                }),
+            };
 
-        // The verifier's computation leads from the revealed values back to the bucket root.
-        let witness = witness.unwrap();
-        let mut values = witness.values();
-        let recomputed = bucket_root_from_revealed_values(
-            &mut TreeHasher::new(&public_seed),
-            &selection,
-            || values.next().unwrap(),
-        );
-        assert_eq!(recomputed, root);
-        assert!(values.next().is_none());
+            let (root, witness) = build_bucket(&secrets, &public_seed, coord, bucket, None);
+            assert!(witness.is_none());
+            let (root_with_selection, witness) =
+                build_bucket(&secrets, &public_seed, coord, bucket, Some(&selection));
+            assert_eq!(root, root_with_selection);
+
+            // The verifier's computation leads from the revealed values back to the bucket root.
+            let witness = witness.unwrap();
+            let mut values = witness.values();
+            let recomputed = bucket_root_from_revealed_values(
+                &mut TreeHasher::new(&public_seed),
+                coord,
+                &selection,
+                || values.next().unwrap(),
+            );
+            assert_eq!(recomputed, root);
+            assert!(values.next().is_none());
+        }
     }
 }

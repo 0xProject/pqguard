@@ -133,19 +133,19 @@ pragma solidity =0.8.39;
 /// (the next signature field, or the discarded half of a hash output). Each memory write places
 /// that low half either where the next write replaces it or beyond the hashed length.
 library BgsCc127Verifier {
-    /// @dev Wire length of a signature: 4 + 16 + 10⋅7⋅16 + 2⋅16 + 10⋅16 bytes.
-    uint256 internal constant SIGNATURE_LENGTH = 1332;
+    /// @dev Wire length of a signature: 4 + 16 + 2⋅(6⋅6⋅16 + 6⋅16 + 11⋅16) bytes.
+    uint256 internal constant SIGNATURE_LENGTH = 1716;
 
     /// @dev Exclusive upper bound of the 32-bit rejection field of the encoder word.
-    uint256 internal constant REJECTION_THRESHOLD = 49_798;
+    uint256 internal constant REJECTION_THRESHOLD = 60_188;
 
-    /// @dev 25¹⁰, the exclusive upper bound of the codeword integer of the encoder word.
-    uint256 internal constant CODEWORD_SPACE = 95_367_431_640_625;
+    /// @dev 11¹², the exclusive upper bound of the codeword integer of the encoder word.
+    uint256 internal constant CODEWORD_SPACE = 3_138_428_376_721;
 
-    /// @dev The 25 codewords in lexicographic order of (e₁, ..., e₆), one byte per codeword with
-    ///      index 0 in the least significant byte. A byte is `e₆ | (e₅ ≪ 2) | (e₄ ≪ 3) |
-    ///      (e₃ ≪ 4) | (e₂ ≪ 5) | (e₁ ≪ 6)`.
-    uint256 internal constant CODEWORD_TABLE = 0x00000000000000706864615854514c4945423834312c2925221c1915120d0a06;
+    /// @dev The 11 codewords in lexicographic order of (e₁, ..., e₅), one byte per codeword with
+    ///      index 0 in the least significant byte. A byte is `e₅ | (e₄ ≪ 2) | (e₃ ≪ 3) |
+    ///      (e₂ ≪ 4) | (e₁ ≪ 5)`.
+    uint256 internal constant CODEWORD_TABLE = 0x000000000000000000000000000000000000000000302824211814110c090502;
 
     /// @dev Domain separator of `derivePublicSeed`.
     bytes32 internal constant PUBLIC_SEED_DOMAIN = keccak256("PQGuard.v1.public_seed");
@@ -165,467 +165,510 @@ library BgsCc127Verifier {
     function verify(bytes11 publicSeed, bytes16 root, uint32 epoch, bytes32 digest, bytes calldata signature)
         internal
         pure
-        returns (bool)
+        returns (bool valid)
     {
         if (signature.length != SIGNATURE_LENGTH) {
             return false;
         }
 
-        bytes4 counter = bytes4(signature[0:4]);
-        bytes16 salt = bytes16(signature[4:20]);
-
-        bytes32 compressedMessage =
-            keccak256(bytes.concat(bytes1(0x05), publicSeed, salt, bytes4(0), root, bytes4(epoch), bytes12(0), digest));
-        uint256 encoderWord =
-            uint256(keccak256(bytes.concat(bytes1(0x06), publicSeed, bytes16(0), counter, compressedMessage)));
-
-        if ((encoderWord >> 224) >= REJECTION_THRESHOLD) {
-            return false;
-        }
-
-        uint256 codewordInteger = (encoderWord >> 105) & ((1 << 47) - 1);
-        if (codewordInteger >= CODEWORD_SPACE) {
-            return false;
-        }
-
-        // Byte ℓ of `packedCodewords` is the `CODEWORD_TABLE` byte of layer ℓ.
-        uint256 packedCodewords;
-        unchecked {
-            packedCodewords = (CODEWORD_TABLE >> ((codewordInteger % 25) << 3)) & 0xff;
-            codewordInteger /= 25;
-            packedCodewords |= ((CODEWORD_TABLE >> ((codewordInteger % 25) << 3)) & 0xff) << 8;
-            codewordInteger /= 25;
-            packedCodewords |= ((CODEWORD_TABLE >> ((codewordInteger % 25) << 3)) & 0xff) << 16;
-            codewordInteger /= 25;
-            packedCodewords |= ((CODEWORD_TABLE >> ((codewordInteger % 25) << 3)) & 0xff) << 24;
-            codewordInteger /= 25;
-            packedCodewords |= ((CODEWORD_TABLE >> ((codewordInteger % 25) << 3)) & 0xff) << 32;
-            codewordInteger /= 25;
-            packedCodewords |= ((CODEWORD_TABLE >> ((codewordInteger % 25) << 3)) & 0xff) << 40;
-            codewordInteger /= 25;
-            packedCodewords |= ((CODEWORD_TABLE >> ((codewordInteger % 25) << 3)) & 0xff) << 48;
-            codewordInteger /= 25;
-            packedCodewords |= ((CODEWORD_TABLE >> ((codewordInteger % 25) << 3)) & 0xff) << 56;
-            codewordInteger /= 25;
-            packedCodewords |= ((CODEWORD_TABLE >> ((codewordInteger % 25) << 3)) & 0xff) << 64;
-            codewordInteger /= 25;
-            packedCodewords |= ((CODEWORD_TABLE >> (codewordInteger << 3)) & 0xff) << 72;
-        }
-
-        bytes32 computedRoot;
-
         // Positions are built already shifted left by 224 bits, so one `mstore(0x0c, position)`
         // places them at bytes 0x0c..0x0f.
         assembly ("memory-safe") {
-            // Bytes 0x01..0x0b keep `publicSeed`; later code rewrites only the tag at byte 0x00.
-            mstore(0x00, shr(0x08, publicSeed))
+            let header := calldataload(signature.offset)
+            let shiftedSeed := shr(0x08, publicSeed)
 
-            let cursor := add(0x14, signature.offset)
-            let bucket := and(0x3ff, shr(0xd6, encoderWord))
-            let bucketChainBase := shl(0xf6, bucket)
-            let bucketCombineBase := shl(0xf4, bucket)
-            let nextRoot := 0
-            let sibling := 0
-            let parent := 0
-            let activeNodeId := 0
+            // Message compression (tag 0x05, 96 B) uses temporary memory at the free memory
+            // pointer without advancing it.
+            let ptr := mload(0x40)
+            mstore(ptr, or(shl(0xf8, 0x05), or(shiftedSeed, shl(0x20, shr(0x80, shl(0x20, header))))))
+            mstore(add(0x20, ptr), or(root, shl(0x60, epoch)))
+            mstore(add(0x40, ptr), digest)
+            let compressedMessage := keccak256(ptr, 0x60)
 
-            // 1. Layers 9 down to 0
-            for { let layer := 0x09 } true { layer := sub(layer, 0x01) } {
-                let leafShift := sub(0xce, mul(0x06, layer))
-                let leaf := and(0x3f, shr(leafShift, encoderWord))
+            // Encoder hash (tag 0x06, 64 B) in scratch space. Bytes 0x01..0x0b keep `publicSeed`
+            // for all 179 subsequent hashes, which rewrite only byte 0x00 and bytes 0x0c..0x3f.
+            mstore(0x00, or(shl(0xf8, 0x06), or(shiftedSeed, shr(0xe0, header))))
+            mstore(0x20, compressedMessage)
+            let encoderWord := keccak256(0x00, 0x40)
 
-                // The owner tree index is the 2-bit field at bit 212 for layer 0 and the leaf index
-                // of layer `layer - 1` otherwise. Both start at bit `leafShift + 6`; only the width
-                // differs.
-                let ownerMask := 0x3f
-                if iszero(layer) { ownerMask := 0x03 }
-                let owner := and(ownerMask, shr(add(0x06, leafShift), encoderWord))
+            let codewordInteger := and(0x3ffffffffff, shr(0x58, encoderWord))
+            if and(lt(shr(0xe0, encoderWord), REJECTION_THRESHOLD), lt(codewordInteger, CODEWORD_SPACE)) {
+                // Pack both 47-bit coordinate slices in consumption order: coordinate 0 in bits
+                // 46..0, coordinate 1 in bits 93..47. Each slice holds bucket (11) ||
+                // initialOwner (6) || leaves 0..5 (30, layer 5 lowest).
+                let coordBits :=
+                    or(
+                        and(0x7fffffffffff, shr(0xb1, encoderWord)),
+                        shl(0x2f, and(0x7fffffffffff, shr(0x82, encoderWord)))
+                    )
 
-                let codeword := and(0xff, shr(shl(0x03, layer), packedCodewords))
-                let layerChainBase := or(bucketChainBase, or(shl(0xf2, layer), shl(0xec, owner)))
-                let layerCombineBase := or(bucketCombineBase, or(shl(0xf0, layer), shl(0xea, owner)))
+                let cursor := add(0x14, signature.offset)
+                let coord0Root := 0
+                let sibling := 0
 
-                // 1a. Guard chain (tag 0x02, chain = 0): e₆ ∈ {0, 1, 2} steps
-                let guardValue := calldataload(cursor)
-                let guardSteps := and(0x03, codeword)
-                if guardSteps {
-                    mstore8(0x00, 0x02)
-                    let guardChainBase := or(layerChainBase, shl(0xe4, leaf))
-                    if eq(0x02, guardSteps) {
-                        mstore(0x0c, or(guardChainBase, shl(0xe2, 0x01)))
+                // All tree hashes except chain steps use tag 0x03; chain steps restore 0x03.
+                mstore8(0x00, 0x03)
+
+                // Coordinates 0 and 1
+                for { let coordFlag := 0 } true { coordFlag := shl(0xff, 0x01) } {
+                    // Unpack this coordinate's 6 base-11 codeword digits in verification order:
+                    // bytes 0..5 hold layers 5 down to 0.
+                    let coordCodewords := byte(sub(0x1f, mod(codewordInteger, 0x0b)), CODEWORD_TABLE)
+                    codewordInteger := div(codewordInteger, 0x0b)
+                    coordCodewords := or(
+                        shl(0x08, coordCodewords),
+                        byte(sub(0x1f, mod(codewordInteger, 0x0b)), CODEWORD_TABLE)
+                    )
+                    codewordInteger := div(codewordInteger, 0x0b)
+                    coordCodewords := or(
+                        shl(0x08, coordCodewords),
+                        byte(sub(0x1f, mod(codewordInteger, 0x0b)), CODEWORD_TABLE)
+                    )
+                    codewordInteger := div(codewordInteger, 0x0b)
+                    coordCodewords := or(
+                        shl(0x08, coordCodewords),
+                        byte(sub(0x1f, mod(codewordInteger, 0x0b)), CODEWORD_TABLE)
+                    )
+                    codewordInteger := div(codewordInteger, 0x0b)
+                    coordCodewords := or(
+                        shl(0x08, coordCodewords),
+                        byte(sub(0x1f, mod(codewordInteger, 0x0b)), CODEWORD_TABLE)
+                    )
+                    codewordInteger := div(codewordInteger, 0x0b)
+                    coordCodewords := or(
+                        shl(0x08, coordCodewords),
+                        byte(sub(0x1f, mod(codewordInteger, 0x0b)), CODEWORD_TABLE)
+                    )
+                    codewordInteger := div(codewordInteger, 0x0b)
+
+                    let bucketChainBase := or(coordFlag, shl(0xf4, and(0x7ff, shr(0x24, coordBits))))
+                    let nextRoot := 0
+
+                    // 1. Layers 5 down to 0
+                    for { let layer := 0x05 } true { layer := sub(layer, 0x01) } {
+                        let leaf := and(0x1f, coordBits)
+                        coordBits := shr(0x05, coordBits)
+
+                        // The owner tree index is the 6-bit initial owner for layer 0 and the
+                        // 5-bit leaf index of layer `layer - 1` otherwise; shifting `coordBits` by
+                        // 5 places both at bit 0.
+                        let owner := and(add(0x1f, shl(0x05, iszero(layer))), coordBits)
+
+                        let layerChainBase := or(bucketChainBase, or(shl(0xf1, layer), shl(0xeb, owner)))
+
+                        // 1a. Guard chain (tag 0x02, chain = 0): e₅ ∈ {0, 1, 2} steps
+                        let guardValue := calldataload(cursor)
+                        let guardSteps := and(0x03, coordCodewords)
+                        if guardSteps {
+                            mstore8(0x00, 0x02)
+                            let guardChainBase := or(layerChainBase, shl(0xe4, leaf))
+                            if eq(0x02, guardSteps) {
+                                mstore(0x0c, or(guardChainBase, shl(0xe2, 0x01)))
+                                mstore(0x10, guardValue)
+                                guardValue := keccak256(0x00, 0x20)
+                            }
+                            mstore(0x0c, or(guardChainBase, shl(0xe2, 0x02)))
+                            mstore(0x10, guardValue)
+                            guardValue := keccak256(0x00, 0x20)
+                            mstore8(0x00, 0x03)
+                        }
+
+                        // 1b. Owner tree leaf (tag 0x03, tree = 0): guard chain end with the root
+                        //     from the layer below. Node-combine leading fields sit 3 bits below
+                        //     chain-step fields because of the 3-bit `tree` prefix.
+                        let layerCombineBase := shr(0x03, layerChainBase)
+                        mstore(0x0c, or(layerCombineBase, shl(0xe3, leaf)))
                         mstore(0x10, guardValue)
-                        guardValue := keccak256(0x00, 0x20)
+                        mstore(0x20, nextRoot)
+                        let node := keccak256(0x00, 0x30)
+
+                        // 1c. Owner tree (tag 0x03, tree = 1), depths 4 down to 0. Depths 4..1
+                        //     have a node chain (tag 0x02, chain = 1); depth 0 has none.
+                        //     `heapIdx` starts at `32 + leaf`, so `heapIdx >> d` is the active
+                        //     node's heap index at step `d` and bit `d` gives its side.
+                        //     Bases use `add` on disjoint bit fields so the optimizer computes
+                        //     each base once instead of re-applying its constant tag per level.
+                        let heapIdx := or(0x20, leaf)
+                        let ownerNodeBase := add(shl(0xfd, 0x01), layerCombineBase)
+                        let internalEdgeBase := add(shl(0xe2, 0x101), layerChainBase)
+
+                        // Depth 4 (e₄ = bit 2 = 0x04)
+                        sibling := calldataload(add(0x10, cursor))
+                        mstore8(0x00, 0x02)
+                        mstore(0x0c, or(internalEdgeBase, shl(0xe4, heapIdx)))
+                        mstore(0x10, node)
+                        node := keccak256(0x00, 0x20)
+                        if and(0x04, coordCodewords) {
+                            mstore(0x0c, or(internalEdgeBase, shl(0xe4, xor(0x01, heapIdx))))
+                            mstore(0x10, sibling)
+                            sibling := keccak256(0x00, 0x20)
+                        }
+                        mstore8(0x00, 0x03)
+                        mstore(0x0c, or(ownerNodeBase, shl(0xe3, shr(0x01, heapIdx))))
+                        switch and(0x01, heapIdx)
+                        case 0 {
+                            mstore(0x10, node)
+                            mstore(0x20, sibling)
+                        }
+                        default {
+                            mstore(0x10, sibling)
+                            mstore(0x20, node)
+                        }
+                        node := keccak256(0x00, 0x30)
+
+                        // Depth 3 (e₃ = bit 3 = 0x08)
+                        sibling := calldataload(add(0x20, cursor))
+                        mstore8(0x00, 0x02)
+                        mstore(0x0c, or(internalEdgeBase, shl(0xe4, shr(0x01, heapIdx))))
+                        mstore(0x10, node)
+                        node := keccak256(0x00, 0x20)
+                        if and(0x08, coordCodewords) {
+                            mstore(0x0c, or(internalEdgeBase, shl(0xe4, xor(0x01, shr(0x01, heapIdx)))))
+                            mstore(0x10, sibling)
+                            sibling := keccak256(0x00, 0x20)
+                        }
+                        mstore8(0x00, 0x03)
+                        mstore(0x0c, or(ownerNodeBase, shl(0xe3, shr(0x02, heapIdx))))
+                        switch and(0x02, heapIdx)
+                        case 0 {
+                            mstore(0x10, node)
+                            mstore(0x20, sibling)
+                        }
+                        default {
+                            mstore(0x10, sibling)
+                            mstore(0x20, node)
+                        }
+                        node := keccak256(0x00, 0x30)
+
+                        // Depth 2 (e₂ = bit 4 = 0x10)
+                        sibling := calldataload(add(0x30, cursor))
+                        mstore8(0x00, 0x02)
+                        mstore(0x0c, or(internalEdgeBase, shl(0xe4, shr(0x02, heapIdx))))
+                        mstore(0x10, node)
+                        node := keccak256(0x00, 0x20)
+                        if and(0x10, coordCodewords) {
+                            mstore(0x0c, or(internalEdgeBase, shl(0xe4, xor(0x01, shr(0x02, heapIdx)))))
+                            mstore(0x10, sibling)
+                            sibling := keccak256(0x00, 0x20)
+                        }
+                        mstore8(0x00, 0x03)
+                        mstore(0x0c, or(ownerNodeBase, shl(0xe3, shr(0x03, heapIdx))))
+                        switch and(0x04, heapIdx)
+                        case 0 {
+                            mstore(0x10, node)
+                            mstore(0x20, sibling)
+                        }
+                        default {
+                            mstore(0x10, sibling)
+                            mstore(0x20, node)
+                        }
+                        node := keccak256(0x00, 0x30)
+
+                        // Depth 1 (e₁ = bit 5 = 0x20)
+                        sibling := calldataload(add(0x40, cursor))
+                        mstore8(0x00, 0x02)
+                        mstore(0x0c, or(internalEdgeBase, shl(0xe4, shr(0x03, heapIdx))))
+                        mstore(0x10, node)
+                        node := keccak256(0x00, 0x20)
+                        if and(0x20, coordCodewords) {
+                            mstore(0x0c, or(internalEdgeBase, shl(0xe4, xor(0x01, shr(0x03, heapIdx)))))
+                            mstore(0x10, sibling)
+                            sibling := keccak256(0x00, 0x20)
+                        }
+                        mstore8(0x00, 0x03)
+                        mstore(0x0c, or(ownerNodeBase, shl(0xe3, shr(0x04, heapIdx))))
+                        switch and(0x08, heapIdx)
+                        case 0 {
+                            mstore(0x10, node)
+                            mstore(0x20, sibling)
+                        }
+                        default {
+                            mstore(0x10, sibling)
+                            mstore(0x20, node)
+                        }
+                        node := keccak256(0x00, 0x30)
+
+                        // Depth 0 (no chain; parent = 1; tag 0x03 is already at byte 0x00)
+                        sibling := calldataload(add(0x50, cursor))
+                        mstore(0x0c, or(ownerNodeBase, shl(0xe3, 0x01)))
+                        switch and(0x10, heapIdx)
+                        case 0 {
+                            mstore(0x10, node)
+                            mstore(0x20, sibling)
+                        }
+                        default {
+                            mstore(0x10, sibling)
+                            mstore(0x20, node)
+                        }
+                        nextRoot := keccak256(0x00, 0x30)
+
+                        cursor := add(0x60, cursor)
+                        coordCodewords := shr(0x08, coordCodewords)
+                        if iszero(layer) { break }
                     }
-                    mstore(0x0c, or(guardChainBase, shl(0xe2, 0x02)))
-                    mstore(0x10, guardValue)
-                    guardValue := keccak256(0x00, 0x20)
+
+                    // 2. Initial owner tree (tag 0x03 is already at byte 0x00; tree = 2)
+                    let node := nextRoot
+                    let heapIdx := or(0x40, and(0x3f, coordBits))
+                    let initialOwnerBase := add(shl(0xfd, 0x02), shr(0x03, bucketChainBase))
+
+                    // Height 0
+                    sibling := calldataload(cursor)
+                    mstore(0x0c, or(initialOwnerBase, shl(0xeb, shr(0x01, heapIdx))))
+                    switch and(0x01, heapIdx)
+                    case 0 {
+                        mstore(0x10, node)
+                        mstore(0x20, sibling)
+                    }
+                    default {
+                        mstore(0x10, sibling)
+                        mstore(0x20, node)
+                    }
+                    node := keccak256(0x00, 0x30)
+
+                    // Height 1
+                    sibling := calldataload(add(0x10, cursor))
+                    mstore(0x0c, or(initialOwnerBase, shl(0xeb, shr(0x02, heapIdx))))
+                    switch and(0x02, heapIdx)
+                    case 0 {
+                        mstore(0x10, node)
+                        mstore(0x20, sibling)
+                    }
+                    default {
+                        mstore(0x10, sibling)
+                        mstore(0x20, node)
+                    }
+                    node := keccak256(0x00, 0x30)
+
+                    // Height 2
+                    sibling := calldataload(add(0x20, cursor))
+                    mstore(0x0c, or(initialOwnerBase, shl(0xeb, shr(0x03, heapIdx))))
+                    switch and(0x04, heapIdx)
+                    case 0 {
+                        mstore(0x10, node)
+                        mstore(0x20, sibling)
+                    }
+                    default {
+                        mstore(0x10, sibling)
+                        mstore(0x20, node)
+                    }
+                    node := keccak256(0x00, 0x30)
+
+                    // Height 3
+                    sibling := calldataload(add(0x30, cursor))
+                    mstore(0x0c, or(initialOwnerBase, shl(0xeb, shr(0x04, heapIdx))))
+                    switch and(0x08, heapIdx)
+                    case 0 {
+                        mstore(0x10, node)
+                        mstore(0x20, sibling)
+                    }
+                    default {
+                        mstore(0x10, sibling)
+                        mstore(0x20, node)
+                    }
+                    node := keccak256(0x00, 0x30)
+
+                    // Height 4
+                    sibling := calldataload(add(0x40, cursor))
+                    mstore(0x0c, or(initialOwnerBase, shl(0xeb, shr(0x05, heapIdx))))
+                    switch and(0x10, heapIdx)
+                    case 0 {
+                        mstore(0x10, node)
+                        mstore(0x20, sibling)
+                    }
+                    default {
+                        mstore(0x10, sibling)
+                        mstore(0x20, node)
+                    }
+                    node := keccak256(0x00, 0x30)
+
+                    // Height 5 (parent = 1)
+                    sibling := calldataload(add(0x50, cursor))
+                    mstore(0x0c, or(initialOwnerBase, shl(0xeb, 0x01)))
+                    switch and(0x20, heapIdx)
+                    case 0 {
+                        mstore(0x10, node)
+                        mstore(0x20, sibling)
+                    }
+                    default {
+                        mstore(0x10, sibling)
+                        mstore(0x20, node)
+                    }
+                    node := keccak256(0x00, 0x30)
+                    cursor := add(0x60, cursor)
+
+                    // 3. Bucket tree (tag 0x03 is already at byte 0x00; tree = 3)
+                    heapIdx := or(0x800, and(0x7ff, shr(0x06, coordBits)))
+                    let outerBucketBase := add(shl(0xfd, 0x03), shr(0x03, coordFlag))
+
+                    // Height 0
+                    sibling := calldataload(cursor)
+                    mstore(0x0c, or(outerBucketBase, shl(0xf1, shr(0x01, heapIdx))))
+                    switch and(0x01, heapIdx)
+                    case 0 {
+                        mstore(0x10, node)
+                        mstore(0x20, sibling)
+                    }
+                    default {
+                        mstore(0x10, sibling)
+                        mstore(0x20, node)
+                    }
+                    node := keccak256(0x00, 0x30)
+
+                    // Height 1
+                    sibling := calldataload(add(0x10, cursor))
+                    mstore(0x0c, or(outerBucketBase, shl(0xf1, shr(0x02, heapIdx))))
+                    switch and(0x02, heapIdx)
+                    case 0 {
+                        mstore(0x10, node)
+                        mstore(0x20, sibling)
+                    }
+                    default {
+                        mstore(0x10, sibling)
+                        mstore(0x20, node)
+                    }
+                    node := keccak256(0x00, 0x30)
+
+                    // Height 2
+                    sibling := calldataload(add(0x20, cursor))
+                    mstore(0x0c, or(outerBucketBase, shl(0xf1, shr(0x03, heapIdx))))
+                    switch and(0x04, heapIdx)
+                    case 0 {
+                        mstore(0x10, node)
+                        mstore(0x20, sibling)
+                    }
+                    default {
+                        mstore(0x10, sibling)
+                        mstore(0x20, node)
+                    }
+                    node := keccak256(0x00, 0x30)
+
+                    // Height 3
+                    sibling := calldataload(add(0x30, cursor))
+                    mstore(0x0c, or(outerBucketBase, shl(0xf1, shr(0x04, heapIdx))))
+                    switch and(0x08, heapIdx)
+                    case 0 {
+                        mstore(0x10, node)
+                        mstore(0x20, sibling)
+                    }
+                    default {
+                        mstore(0x10, sibling)
+                        mstore(0x20, node)
+                    }
+                    node := keccak256(0x00, 0x30)
+
+                    // Height 4
+                    sibling := calldataload(add(0x40, cursor))
+                    mstore(0x0c, or(outerBucketBase, shl(0xf1, shr(0x05, heapIdx))))
+                    switch and(0x10, heapIdx)
+                    case 0 {
+                        mstore(0x10, node)
+                        mstore(0x20, sibling)
+                    }
+                    default {
+                        mstore(0x10, sibling)
+                        mstore(0x20, node)
+                    }
+                    node := keccak256(0x00, 0x30)
+
+                    // Height 5
+                    sibling := calldataload(add(0x50, cursor))
+                    mstore(0x0c, or(outerBucketBase, shl(0xf1, shr(0x06, heapIdx))))
+                    switch and(0x20, heapIdx)
+                    case 0 {
+                        mstore(0x10, node)
+                        mstore(0x20, sibling)
+                    }
+                    default {
+                        mstore(0x10, sibling)
+                        mstore(0x20, node)
+                    }
+                    node := keccak256(0x00, 0x30)
+
+                    // Height 6
+                    sibling := calldataload(add(0x60, cursor))
+                    mstore(0x0c, or(outerBucketBase, shl(0xf1, shr(0x07, heapIdx))))
+                    switch and(0x40, heapIdx)
+                    case 0 {
+                        mstore(0x10, node)
+                        mstore(0x20, sibling)
+                    }
+                    default {
+                        mstore(0x10, sibling)
+                        mstore(0x20, node)
+                    }
+                    node := keccak256(0x00, 0x30)
+
+                    // Height 7
+                    sibling := calldataload(add(0x70, cursor))
+                    mstore(0x0c, or(outerBucketBase, shl(0xf1, shr(0x08, heapIdx))))
+                    switch and(0x80, heapIdx)
+                    case 0 {
+                        mstore(0x10, node)
+                        mstore(0x20, sibling)
+                    }
+                    default {
+                        mstore(0x10, sibling)
+                        mstore(0x20, node)
+                    }
+                    node := keccak256(0x00, 0x30)
+
+                    // Height 8
+                    sibling := calldataload(add(0x80, cursor))
+                    mstore(0x0c, or(outerBucketBase, shl(0xf1, shr(0x09, heapIdx))))
+                    switch and(0x100, heapIdx)
+                    case 0 {
+                        mstore(0x10, node)
+                        mstore(0x20, sibling)
+                    }
+                    default {
+                        mstore(0x10, sibling)
+                        mstore(0x20, node)
+                    }
+                    node := keccak256(0x00, 0x30)
+
+                    // Height 9
+                    sibling := calldataload(add(0x90, cursor))
+                    mstore(0x0c, or(outerBucketBase, shl(0xf1, shr(0x0a, heapIdx))))
+                    switch and(0x200, heapIdx)
+                    case 0 {
+                        mstore(0x10, node)
+                        mstore(0x20, sibling)
+                    }
+                    default {
+                        mstore(0x10, sibling)
+                        mstore(0x20, node)
+                    }
+                    node := keccak256(0x00, 0x30)
+
+                    // Height 10 (parent = 1)
+                    sibling := calldataload(add(0xa0, cursor))
+                    mstore(0x0c, or(outerBucketBase, shl(0xf1, 0x01)))
+                    switch and(0x400, heapIdx)
+                    case 0 {
+                        mstore(0x10, node)
+                        mstore(0x20, sibling)
+                    }
+                    default {
+                        mstore(0x10, sibling)
+                        mstore(0x20, node)
+                    }
+                    node := keccak256(0x00, 0x30)
+
+                    if coordFlag {
+                        // 4. Key root (tag 0x03 is already at byte 0x00; tree = 4): coordinate 0
+                        //    root (left) with coordinate 1 root (right)
+                        mstore(0x0c, shl(0xfd, 0x04))
+                        mstore(0x10, coord0Root)
+                        mstore(0x20, node)
+                        valid := eq(shr(0x80, root), shr(0x80, keccak256(0x00, 0x30)))
+                        break
+                    }
+                    coord0Root := node
+                    cursor := add(0xb0, cursor)
+                    coordBits := shr(0x11, coordBits)
                 }
-
-                // 1b. Owner tree leaf (tag 0x03, tree = 0): guard chain end with the root from the
-                //     layer below
-                mstore8(0x00, 0x03)
-                mstore(0x0c, or(layerCombineBase, shl(0xe4, leaf)))
-                mstore(0x10, guardValue)
-                mstore(0x20, nextRoot)
-                let node := keccak256(0x00, 0x30)
-
-                // 1c. Owner tree (tag 0x03, tree = 1), depths 5 down to 0. Depths 5..1 have a
-                //     node chain (tag 0x02, chain = 1); depth 0 has none.
-                let nodeIndex := leaf
-                let ownerNodeBase := or(shl(0xfe, 0x01), layerCombineBase)
-                let internalEdgeBase := or(shl(0xe2, 0x201), layerChainBase)
-
-                // Depth 5 (depthBit = 0x40, parentBit = 0x20, e₅ = bit 2 = 0x04)
-                sibling := calldataload(add(0x10, cursor))
-                mstore8(0x00, 0x02)
-                activeNodeId := or(0x40, nodeIndex)
-                mstore(0x0c, or(internalEdgeBase, shl(0xe4, activeNodeId)))
-                mstore(0x10, node)
-                node := keccak256(0x00, 0x20)
-                if and(0x04, codeword) {
-                    mstore(0x0c, or(internalEdgeBase, shl(0xe4, xor(0x01, activeNodeId))))
-                    mstore(0x10, sibling)
-                    sibling := keccak256(0x00, 0x20)
-                }
-                mstore8(0x00, 0x03)
-                parent := shr(0x01, nodeIndex)
-                mstore(0x0c, or(ownerNodeBase, shl(0xe4, or(0x20, parent))))
-                switch and(0x01, nodeIndex)
-                case 0 {
-                    mstore(0x10, node)
-                    mstore(0x20, sibling)
-                }
-                default {
-                    mstore(0x10, sibling)
-                    mstore(0x20, node)
-                }
-                node := keccak256(0x00, 0x30)
-                nodeIndex := parent
-
-                // Depth 4 (depthBit = 0x20, parentBit = 0x10, e₄ = bit 3 = 0x08)
-                sibling := calldataload(add(0x20, cursor))
-                mstore8(0x00, 0x02)
-                activeNodeId := or(0x20, nodeIndex)
-                mstore(0x0c, or(internalEdgeBase, shl(0xe4, activeNodeId)))
-                mstore(0x10, node)
-                node := keccak256(0x00, 0x20)
-                if and(0x08, codeword) {
-                    mstore(0x0c, or(internalEdgeBase, shl(0xe4, xor(0x01, activeNodeId))))
-                    mstore(0x10, sibling)
-                    sibling := keccak256(0x00, 0x20)
-                }
-                mstore8(0x00, 0x03)
-                parent := shr(0x01, nodeIndex)
-                mstore(0x0c, or(ownerNodeBase, shl(0xe4, or(0x10, parent))))
-                switch and(0x01, nodeIndex)
-                case 0 {
-                    mstore(0x10, node)
-                    mstore(0x20, sibling)
-                }
-                default {
-                    mstore(0x10, sibling)
-                    mstore(0x20, node)
-                }
-                node := keccak256(0x00, 0x30)
-                nodeIndex := parent
-
-                // Depth 3 (depthBit = 0x10, parentBit = 0x08, e₃ = bit 4 = 0x10)
-                sibling := calldataload(add(0x30, cursor))
-                mstore8(0x00, 0x02)
-                activeNodeId := or(0x10, nodeIndex)
-                mstore(0x0c, or(internalEdgeBase, shl(0xe4, activeNodeId)))
-                mstore(0x10, node)
-                node := keccak256(0x00, 0x20)
-                if and(0x10, codeword) {
-                    mstore(0x0c, or(internalEdgeBase, shl(0xe4, xor(0x01, activeNodeId))))
-                    mstore(0x10, sibling)
-                    sibling := keccak256(0x00, 0x20)
-                }
-                mstore8(0x00, 0x03)
-                parent := shr(0x01, nodeIndex)
-                mstore(0x0c, or(ownerNodeBase, shl(0xe4, or(0x08, parent))))
-                switch and(0x01, nodeIndex)
-                case 0 {
-                    mstore(0x10, node)
-                    mstore(0x20, sibling)
-                }
-                default {
-                    mstore(0x10, sibling)
-                    mstore(0x20, node)
-                }
-                node := keccak256(0x00, 0x30)
-                nodeIndex := parent
-
-                // Depth 2 (depthBit = 0x08, parentBit = 0x04, e₂ = bit 5 = 0x20)
-                sibling := calldataload(add(0x40, cursor))
-                mstore8(0x00, 0x02)
-                activeNodeId := or(0x08, nodeIndex)
-                mstore(0x0c, or(internalEdgeBase, shl(0xe4, activeNodeId)))
-                mstore(0x10, node)
-                node := keccak256(0x00, 0x20)
-                if and(0x20, codeword) {
-                    mstore(0x0c, or(internalEdgeBase, shl(0xe4, xor(0x01, activeNodeId))))
-                    mstore(0x10, sibling)
-                    sibling := keccak256(0x00, 0x20)
-                }
-                mstore8(0x00, 0x03)
-                parent := shr(0x01, nodeIndex)
-                mstore(0x0c, or(ownerNodeBase, shl(0xe4, or(0x04, parent))))
-                switch and(0x01, nodeIndex)
-                case 0 {
-                    mstore(0x10, node)
-                    mstore(0x20, sibling)
-                }
-                default {
-                    mstore(0x10, sibling)
-                    mstore(0x20, node)
-                }
-                node := keccak256(0x00, 0x30)
-                nodeIndex := parent
-
-                // Depth 1 (depthBit = 0x04, parentBit = 0x02, e₁ = bit 6 = 0x40)
-                sibling := calldataload(add(0x50, cursor))
-                mstore8(0x00, 0x02)
-                activeNodeId := or(0x04, nodeIndex)
-                mstore(0x0c, or(internalEdgeBase, shl(0xe4, activeNodeId)))
-                mstore(0x10, node)
-                node := keccak256(0x00, 0x20)
-                if and(0x40, codeword) {
-                    mstore(0x0c, or(internalEdgeBase, shl(0xe4, xor(0x01, activeNodeId))))
-                    mstore(0x10, sibling)
-                    sibling := keccak256(0x00, 0x20)
-                }
-                mstore8(0x00, 0x03)
-                parent := shr(0x01, nodeIndex)
-                mstore(0x0c, or(ownerNodeBase, shl(0xe4, or(0x02, parent))))
-                switch and(0x01, nodeIndex)
-                case 0 {
-                    mstore(0x10, node)
-                    mstore(0x20, sibling)
-                }
-                default {
-                    mstore(0x10, sibling)
-                    mstore(0x20, node)
-                }
-                node := keccak256(0x00, 0x30)
-                nodeIndex := parent
-
-                // Depth 0 (no chain; parent = 1; tag 0x03 is already at byte 0x00)
-                sibling := calldataload(add(0x60, cursor))
-                mstore(0x0c, or(ownerNodeBase, shl(0xe4, 0x01)))
-                switch and(0x01, nodeIndex)
-                case 0 {
-                    mstore(0x10, node)
-                    mstore(0x20, sibling)
-                }
-                default {
-                    mstore(0x10, sibling)
-                    mstore(0x20, node)
-                }
-                nextRoot := keccak256(0x00, 0x30)
-
-                cursor := add(0x70, cursor)
-                if iszero(layer) { break }
             }
-
-            // 2. Initial owner tree (tag 0x03 is already at byte 0x00; tree = 2)
-            let node := nextRoot
-            let nodeIndex := and(0x03, shr(0xd4, encoderWord))
-            let initialOwnerBase := or(shl(0xfe, 0x02), bucketCombineBase)
-
-            // Height 0 (parentBit = 0x02)
-            sibling := calldataload(cursor)
-            parent := shr(0x01, nodeIndex)
-            mstore(0x0c, or(initialOwnerBase, shl(0xf2, or(0x02, parent))))
-            switch and(0x01, nodeIndex)
-            case 0 {
-                mstore(0x10, node)
-                mstore(0x20, sibling)
-            }
-            default {
-                mstore(0x10, sibling)
-                mstore(0x20, node)
-            }
-            node := keccak256(0x00, 0x30)
-            nodeIndex := parent
-
-            // Height 1 (parent = 1)
-            sibling := calldataload(add(0x10, cursor))
-            mstore(0x0c, or(initialOwnerBase, shl(0xf2, 0x01)))
-            switch and(0x01, nodeIndex)
-            case 0 {
-                mstore(0x10, node)
-                mstore(0x20, sibling)
-            }
-            default {
-                mstore(0x10, sibling)
-                mstore(0x20, node)
-            }
-            node := keccak256(0x00, 0x30)
-
-            // 3. Bucket tree (tag 0x03 is already at byte 0x00; tree = 3)
-            nodeIndex := bucket
-            let outerBucketBase := shl(0xfe, 0x03)
-
-            // Height 0 (parentBit = 0x200)
-            sibling := calldataload(add(0x20, cursor))
-            parent := shr(0x01, nodeIndex)
-            mstore(0x0c, or(outerBucketBase, shl(0xf4, or(0x200, parent))))
-            switch and(0x01, nodeIndex)
-            case 0 {
-                mstore(0x10, node)
-                mstore(0x20, sibling)
-            }
-            default {
-                mstore(0x10, sibling)
-                mstore(0x20, node)
-            }
-            node := keccak256(0x00, 0x30)
-            nodeIndex := parent
-
-            // Height 1 (parentBit = 0x100)
-            sibling := calldataload(add(0x30, cursor))
-            parent := shr(0x01, nodeIndex)
-            mstore(0x0c, or(outerBucketBase, shl(0xf4, or(0x100, parent))))
-            switch and(0x01, nodeIndex)
-            case 0 {
-                mstore(0x10, node)
-                mstore(0x20, sibling)
-            }
-            default {
-                mstore(0x10, sibling)
-                mstore(0x20, node)
-            }
-            node := keccak256(0x00, 0x30)
-            nodeIndex := parent
-
-            // Height 2 (parentBit = 0x80)
-            sibling := calldataload(add(0x40, cursor))
-            parent := shr(0x01, nodeIndex)
-            mstore(0x0c, or(outerBucketBase, shl(0xf4, or(0x80, parent))))
-            switch and(0x01, nodeIndex)
-            case 0 {
-                mstore(0x10, node)
-                mstore(0x20, sibling)
-            }
-            default {
-                mstore(0x10, sibling)
-                mstore(0x20, node)
-            }
-            node := keccak256(0x00, 0x30)
-            nodeIndex := parent
-
-            // Height 3 (parentBit = 0x40)
-            sibling := calldataload(add(0x50, cursor))
-            parent := shr(0x01, nodeIndex)
-            mstore(0x0c, or(outerBucketBase, shl(0xf4, or(0x40, parent))))
-            switch and(0x01, nodeIndex)
-            case 0 {
-                mstore(0x10, node)
-                mstore(0x20, sibling)
-            }
-            default {
-                mstore(0x10, sibling)
-                mstore(0x20, node)
-            }
-            node := keccak256(0x00, 0x30)
-            nodeIndex := parent
-
-            // Height 4 (parentBit = 0x20)
-            sibling := calldataload(add(0x60, cursor))
-            parent := shr(0x01, nodeIndex)
-            mstore(0x0c, or(outerBucketBase, shl(0xf4, or(0x20, parent))))
-            switch and(0x01, nodeIndex)
-            case 0 {
-                mstore(0x10, node)
-                mstore(0x20, sibling)
-            }
-            default {
-                mstore(0x10, sibling)
-                mstore(0x20, node)
-            }
-            node := keccak256(0x00, 0x30)
-            nodeIndex := parent
-
-            // Height 5 (parentBit = 0x10)
-            sibling := calldataload(add(0x70, cursor))
-            parent := shr(0x01, nodeIndex)
-            mstore(0x0c, or(outerBucketBase, shl(0xf4, or(0x10, parent))))
-            switch and(0x01, nodeIndex)
-            case 0 {
-                mstore(0x10, node)
-                mstore(0x20, sibling)
-            }
-            default {
-                mstore(0x10, sibling)
-                mstore(0x20, node)
-            }
-            node := keccak256(0x00, 0x30)
-            nodeIndex := parent
-
-            // Height 6 (parentBit = 0x08)
-            sibling := calldataload(add(0x80, cursor))
-            parent := shr(0x01, nodeIndex)
-            mstore(0x0c, or(outerBucketBase, shl(0xf4, or(0x08, parent))))
-            switch and(0x01, nodeIndex)
-            case 0 {
-                mstore(0x10, node)
-                mstore(0x20, sibling)
-            }
-            default {
-                mstore(0x10, sibling)
-                mstore(0x20, node)
-            }
-            node := keccak256(0x00, 0x30)
-            nodeIndex := parent
-
-            // Height 7 (parentBit = 0x04)
-            sibling := calldataload(add(0x90, cursor))
-            parent := shr(0x01, nodeIndex)
-            mstore(0x0c, or(outerBucketBase, shl(0xf4, or(0x04, parent))))
-            switch and(0x01, nodeIndex)
-            case 0 {
-                mstore(0x10, node)
-                mstore(0x20, sibling)
-            }
-            default {
-                mstore(0x10, sibling)
-                mstore(0x20, node)
-            }
-            node := keccak256(0x00, 0x30)
-            nodeIndex := parent
-
-            // Height 8 (parentBit = 0x02)
-            sibling := calldataload(add(0xa0, cursor))
-            parent := shr(0x01, nodeIndex)
-            mstore(0x0c, or(outerBucketBase, shl(0xf4, or(0x02, parent))))
-            switch and(0x01, nodeIndex)
-            case 0 {
-                mstore(0x10, node)
-                mstore(0x20, sibling)
-            }
-            default {
-                mstore(0x10, sibling)
-                mstore(0x20, node)
-            }
-            node := keccak256(0x00, 0x30)
-            nodeIndex := parent
-
-            // Height 9 (parent = 1)
-            sibling := calldataload(add(0xb0, cursor))
-            mstore(0x0c, or(outerBucketBase, shl(0xf4, 0x01)))
-            switch and(0x01, nodeIndex)
-            case 0 {
-                mstore(0x10, node)
-                mstore(0x20, sibling)
-            }
-            default {
-                mstore(0x10, sibling)
-                mstore(0x20, node)
-            }
-            computedRoot := keccak256(0x00, 0x30)
         }
-
-        return bytes16(computedRoot) == root;
     }
 }

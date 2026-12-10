@@ -9,26 +9,31 @@ use subtle::ConstantTimeEq;
 use crate::bgs::{bucket_tree_root, build_all_bucket_roots, sign};
 use crate::context::{KeySecrets, MasterSeed, SigningContext};
 use crate::error::SignerError;
-use crate::params::{Root, Signature, Value, BUCKET_COUNT, VALUE_LEN};
+use crate::params::{Root, Signature, Value, TOTAL_BUCKET_COUNT, VALUE_LEN};
 
-const MAGIC: &[u8; 8] = b"PQGBC001";
+const MAGIC: &[u8; 8] = b"PQGBC002";
 /// `MAGIC || chain_id (32) || safe (20) || guard (20) || signer (20) || epoch (4)`, integers
 /// big-endian.
 const HEADER_LEN: usize = MAGIC.len() + 32 + 3 * Address::len_bytes() + 4;
-const FILE_LEN: usize = HEADER_LEN + BUCKET_COUNT * VALUE_LEN;
+const FILE_LEN: usize = HEADER_LEN + TOTAL_BUCKET_COUNT * VALUE_LEN;
 
-/// The 1,024 bucket roots of one key, which let the signer rebuild one bucket for each signature
-/// in place of the whole key.
+const _: () = {
+    assert!(HEADER_LEN == 104);
+    assert!(FILE_LEN == 65_640);
+};
+
+/// The 4,096 bucket roots of one key (2,048 for coordinate 0 followed by 2,048 for coordinate 1),
+/// which let the signer rebuild two buckets for each signature in place of the whole key.
 ///
 /// The roots are not secret, but the signer trusts them: it signs under the root that they hash
-/// to, and it compares only the bucket that a signature selects with the master seed. `verify`
-/// checks the roots against a root that the caller supplies. Keep the file where only the owner
-/// of the key can write. A signature made under a root other than the key's own root does not
-/// verify, and it still reveals as many secret values as one more signature of the key.
+/// to, and it compares only the two buckets that a signature selects with the master seed.
+/// `verify` checks the roots against a root that the caller supplies. Keep the file where only
+/// the owner of the key can write. A signature made under a root other than the key's own root
+/// does not verify, and it still reveals as many secret values as one more signature of the key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BucketCache {
     context: SigningContext,
-    bucket_roots: Box<[Value; BUCKET_COUNT]>,
+    bucket_roots: Box<[Value; TOTAL_BUCKET_COUNT]>,
 }
 
 impl BucketCache {
@@ -103,7 +108,7 @@ impl BucketCache {
             ),
         )?;
 
-        let mut bucket_roots = Box::new([[0u8; VALUE_LEN]; BUCKET_COUNT]);
+        let mut bucket_roots = Box::new([[0u8; VALUE_LEN]; TOTAL_BUCKET_COUNT]);
         for (bucket_root, chunk) in bucket_roots.iter_mut().zip(roots.chunks_exact(VALUE_LEN)) {
             bucket_root.copy_from_slice(chunk);
         }
@@ -210,7 +215,7 @@ mod tests {
             0x0102_0304,
         )
         .unwrap();
-        let mut bucket_roots = Box::new([[0u8; VALUE_LEN]; BUCKET_COUNT]);
+        let mut bucket_roots = Box::new([[0u8; VALUE_LEN]; TOTAL_BUCKET_COUNT]);
         for (bucket, bucket_root) in bucket_roots.iter_mut().enumerate() {
             bucket_root[..2].copy_from_slice(&(bucket as u16).to_be_bytes());
         }
@@ -260,12 +265,14 @@ mod tests {
             Err(SignerError::RootMismatch { .. })
         ));
 
-        let mut changed = cache.clone();
-        changed.bucket_roots[512][7] ^= 0x80;
-        assert!(matches!(
-            changed.verify(&root),
-            Err(SignerError::RootMismatch { .. })
-        ));
+        for index in [512, TOTAL_BUCKET_COUNT / 2 + 512] {
+            let mut changed = cache.clone();
+            changed.bucket_roots[index][7] ^= 0x80;
+            assert!(matches!(
+                changed.verify(&root),
+                Err(SignerError::RootMismatch { .. })
+            ));
+        }
     }
 
     #[test]

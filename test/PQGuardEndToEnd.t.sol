@@ -94,7 +94,7 @@ contract PQGuardEndToEndTest is SafeTestBase {
             bytes memory contractAndEcdsa =
                 bytes.concat(_signContractHeader(wallets[0].addr, 130), _signEcdsa(wallets[1], h0));
             guard15.verifySignatures(h0, bytes.concat(contractAndEcdsa, abi.encode(uint256(0)), pq1));
-            vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureLength.selector, 1494, 1495));
+            vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureLength.selector, 1878, 1879));
             guard15.verifySignatures(h0, bytes.concat(contractAndEcdsa, abi.encode(uint256(1)), pq1));
             vm.etch(wallets[0].addr, "");
 
@@ -183,7 +183,7 @@ contract PQGuardEndToEndTest is SafeTestBase {
 
             // Flipping 1 bit in wallets[1]'s PQ signature rejects ERC-1271
             bytes memory badPq1 = bytes.concat(pq1);
-            badPq1[1331] ^= 0x80;
+            badPq1[1715] ^= 0x80;
             bytes memory badErc1271 =
                 bytes.concat(_signEcdsa(wallets[0], msgHash), _signEcdsa(wallets[1], msgHash), pq0, badPq1);
             vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[1].addr, msgHash));
@@ -216,7 +216,7 @@ contract PQGuardEndToEndTest is SafeTestBase {
         bytes32 appDigest = vm.parseJsonBytes32(vectorsJson, ".appDigest");
         bytes32 modernHash = SafeLib.getMessageHash(safe13, abi.encode(appDigest));
         bytes memory classical = bytes.concat(_signEcdsa(wallets[0], modernHash), _signEcdsa(wallets[1], modernHash));
-        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureLength.selector, 130, 1462));
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureLength.selector, 130, 1846));
         ISignatureValidator(address(safe13)).isValidSignature(appDigest, classical);
         bytes memory modernSigs = bytes.concat(classical, _vecBytes("v13_erc1271_modern_sig_w0"));
         assertEq(ISignatureValidator(address(safe13)).isValidSignature(appDigest, modernSigs), bytes4(0x1626ba7e));
