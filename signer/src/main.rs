@@ -83,7 +83,7 @@ enum Command {
         append_to: Option<Bytes>,
     },
 
-    /// Compute the digest that PQGuardBase.setRootDigest returns.
+    /// Compute the EIP-712 digest that PQGuardBase.setRootDigest returns.
     SetRootDigest {
         /// The network's current chain ID (block.chainid).
         #[arg(long)]

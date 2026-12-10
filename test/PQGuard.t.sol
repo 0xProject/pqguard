@@ -596,36 +596,28 @@ contract PQGuardTest is SafeTestBase {
         );
         guard.setRoot(bytes16(0), 0, "", "");
 
-        // Verify setRootDigest matches keccak256(abi.encode(...)) using live block.chainid
-        bytes32 expectedSetRootDigest = keccak256(
-            abi.encode(
-                keccak256("PQGuard.v1.set_root"),
-                block.chainid,
-                address(safe15),
-                address(guard),
-                wallets[0].addr,
-                root1,
-                uint256(7),
-                root2,
-                uint256(8)
-            )
+        // Verify domainSeparator and setRootDigest match standard EIP-712 hashing using live block.chainid
+        bytes32 domainTypehash =
+            keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+        bytes32 setRootTypehash = keccak256(
+            "SetRoot(address safe,address signer,bytes16 currentRoot,uint32 currentEpoch,bytes16 newRoot,uint32 expectedEpoch)"
         );
+        bytes32 expectedStructHash = keccak256(
+            abi.encode(setRootTypehash, address(safe15), wallets[0].addr, root1, uint32(7), root2, uint32(8))
+        );
+        bytes32 expectedDomain =
+            keccak256(abi.encode(domainTypehash, keccak256("PQGuard"), keccak256("1"), block.chainid, address(guard)));
+        assertEq(guard.domainSeparator(), expectedDomain);
+        bytes32 expectedSetRootDigest = keccak256(abi.encodePacked(bytes2(0x1901), expectedDomain, expectedStructHash));
         assertEq(guard.setRootDigest(wallets[0].addr, root1, 7, root2, 8), expectedSetRootDigest);
 
         vm.chainId(type(uint64).max);
-        bytes32 expectedForkDigest = keccak256(
-            abi.encode(
-                keccak256("PQGuard.v1.set_root"),
-                uint256(type(uint64).max),
-                address(safe15),
-                address(guard),
-                wallets[0].addr,
-                root1,
-                uint256(7),
-                root2,
-                uint256(8)
-            )
+        bytes32 expectedForkDomain = keccak256(
+            abi.encode(domainTypehash, keccak256("PQGuard"), keccak256("1"), uint256(type(uint64).max), address(guard))
         );
+        assertEq(guard.domainSeparator(), expectedForkDomain);
+        assertTrue(expectedForkDomain != expectedDomain);
+        bytes32 expectedForkDigest = keccak256(abi.encodePacked(bytes2(0x1901), expectedForkDomain, expectedStructHash));
         assertEq(guard.setRootDigest(wallets[0].addr, root1, 7, root2, 8), expectedForkDigest);
         assertTrue(expectedForkDigest != expectedSetRootDigest);
     }

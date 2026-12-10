@@ -95,11 +95,11 @@ contract EvmVersionDummy {
 ///      requires `safe` to pass `_checkSafeConfiguration` and to have this guard installed. Safe
 ///      v1.3.0 does not query a guard when it installs one, so on that version this is the first
 ///      point at which the configuration is checked. Every call verifies `BGS-CC-127` signatures
-///      over `setRootDigest`, which binds `block.chainid`, `safe`, this guard, the caller, the
-///      stored root and epoch, and the requested root and epoch. Setting a nonzero root requires a
-///      signature under the new root and epoch (`currentEpoch + 1`). Replacing or clearing a
-///      nonzero root also requires a signature under the current root and epoch, so an attacker
-///      with the owner's ECDSA key cannot overwrite or clear a registered root.
+///      over `setRootDigest`, an EIP-712 digest that binds `block.chainid`, this guard, `safe`,
+///      the caller, the stored root and epoch, and the requested root and epoch. Setting a nonzero
+///      root requires a signature under the new root and epoch (`currentEpoch + 1`). Replacing or
+///      clearing a nonzero root also requires a signature under the current root and epoch, so an
+///      attacker with the owner's ECDSA key cannot overwrite or clear a registered root.
 ///   3. `ERC-1271` message validation (`PQFallbackHandler` calls `verifySignatures`):
 ///      Safe's `CompatibilityFallbackHandler` calls `safe.checkSignatures` and never calls a
 ///      guard, so it would accept a message with ECDSA signatures alone. `_isAllowedFallback`
@@ -183,8 +183,13 @@ abstract contract PQGuardBase is IGuard, IPQGuardVerifier {
     bytes32 internal constant _SAFE_PROXY_1_5_CODEHASH =
         0x4e381985ca68b3e5d27b4425fa581c19cf33146d3f887a3cfca96f55528ea46f;
 
-    /// @dev Domain separator of `setRootDigest`.
-    bytes32 internal constant SET_ROOT_DOMAIN = keccak256("PQGuard.v1.set_root");
+    bytes32 internal constant EIP712_DOMAIN_TYPEHASH =
+        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    bytes32 internal constant EIP712_NAME_HASH = keccak256("PQGuard");
+    bytes32 internal constant EIP712_VERSION_HASH = keccak256("1");
+    bytes32 internal constant SET_ROOT_TYPEHASH = keccak256(
+        "SetRoot(address safe,address signer,bytes16 currentRoot,uint32 currentEpoch,bytes16 newRoot,uint32 expectedEpoch)"
+    );
 
     /// @dev `keccak256(type(EvmVersionDummy).creationCode)` under solc 0.8.39, London EVM, via-IR, runs = 999,999.
     bytes32 internal constant _EVM_VERSION_DUMMY_INITHASH =
@@ -251,9 +256,16 @@ abstract contract PQGuardBase is IGuard, IPQGuardVerifier {
         return (packed.root(), packed.epoch());
     }
 
-    /// @notice Returns the digest that a signer signs to register, replace, or clear its root.
-    /// @dev Binds `block.chainid` so a signed root update cannot be replayed after a chain ID
-    ///      change. Key derivation still uses `keyChainId`.
+    /// @notice Returns the EIP-712 domain separator of this guard for the current `block.chainid`.
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(
+            abi.encode(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH, block.chainid, address(this))
+        );
+    }
+
+    /// @notice Returns the EIP-712 digest that a signer signs to register, replace, or clear its root.
+    /// @dev Binds `block.chainid` in the EIP-712 domain so a signed root update cannot be replayed
+    ///      after a chain ID change. Key derivation still uses `keyChainId`.
     function setRootDigest(
         address signer,
         bytes16 currentRoot,
@@ -261,19 +273,10 @@ abstract contract PQGuardBase is IGuard, IPQGuardVerifier {
         bytes16 newRoot,
         uint32 expectedEpoch
     ) public view returns (bytes32) {
-        return keccak256(
-            abi.encode(
-                SET_ROOT_DOMAIN,
-                block.chainid,
-                address(safe),
-                address(this),
-                signer,
-                currentRoot,
-                uint256(currentEpoch),
-                newRoot,
-                uint256(expectedEpoch)
-            )
+        bytes32 structHash = keccak256(
+            abi.encode(SET_ROOT_TYPEHASH, address(safe), signer, currentRoot, currentEpoch, newRoot, expectedEpoch)
         );
+        return keccak256(abi.encodePacked(bytes2(0x1901), domainSeparator(), structHash));
     }
 
     /// @notice Sets, replaces, or clears the BGS-CC-127 root of `msg.sender`.

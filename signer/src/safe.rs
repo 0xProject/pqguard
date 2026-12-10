@@ -18,9 +18,21 @@ const SAFE_TX_TYPEHASH: B256 =
 const SAFE_MESSAGE_TYPEHASH: B256 =
     b256!("60b3cbf8b4a223d68d641b3b6ddf9a298e7f33710cf3d3a9d1146b5a6150fbca");
 
-/// `keccak256("PQGuard.v1.set_root")`
-const SET_ROOT_DOMAIN: B256 =
-    b256!("babd6a3c8976c392befcf398f7dcec90fc0db6292b55f9106ae5d533e9db4b90");
+/// `keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)")`
+const PQGUARD_DOMAIN_TYPEHASH: B256 =
+    b256!("8b73c3c69bb8fe3d512ecc4cf759cc79239f7b179b0ffacaa9a75d522b39400f");
+
+/// `keccak256("PQGuard")`
+const PQGUARD_NAME_HASH: B256 =
+    b256!("84b86b283103563aa5db604573645a5328b31ea7a485be26c1fec5a3543fbbd7");
+
+/// `keccak256("1")`
+const PQGUARD_VERSION_HASH: B256 =
+    b256!("c89efdaa54c0f20c7adf612882df0950f5a951637e0307cdcb4c672f298b8bc6");
+
+/// `keccak256("SetRoot(address safe,address signer,bytes16 currentRoot,uint32 currentEpoch,bytes16 newRoot,uint32 expectedEpoch)")`
+const SET_ROOT_TYPEHASH: B256 =
+    b256!("d11396f19076580d1b43c820859b6db3043eecb1f69a5ccc93c494b9241673e1");
 
 pub const SAFE_OP_CALL: u8 = 0;
 pub const SAFE_OP_DELEGATE_CALL: u8 = 1;
@@ -32,6 +44,19 @@ fn safe_domain_separator(live_chain_id: U256, safe: Address) -> B256 {
     encoded[..32].copy_from_slice(DOMAIN_SEPARATOR_TYPEHASH.as_slice());
     encoded[32..64].copy_from_slice(&live_chain_id.to_be_bytes::<32>());
     encoded[76..].copy_from_slice(safe.as_slice());
+    keccak256(encoded)
+}
+
+/// The guard's EIP-712 domain separator (`PQGuardBase.domainSeparator`). The guard computes it
+/// from the chain ID at the time of the call, so `live_chain_id` is `block.chainid` and not
+/// `keyChainId()`.
+fn pqguard_domain_separator(live_chain_id: U256, guard: Address) -> B256 {
+    let mut encoded = [0u8; 160];
+    encoded[..32].copy_from_slice(PQGUARD_DOMAIN_TYPEHASH.as_slice());
+    encoded[32..64].copy_from_slice(PQGUARD_NAME_HASH.as_slice());
+    encoded[64..96].copy_from_slice(PQGUARD_VERSION_HASH.as_slice());
+    encoded[96..128].copy_from_slice(&live_chain_id.to_be_bytes::<32>());
+    encoded[140..].copy_from_slice(guard.as_slice());
     keccak256(encoded)
 }
 
@@ -94,8 +119,8 @@ pub fn safe_erc1271_hash(live_chain_id: U256, safe: Address, data_hash: B256) ->
     safe_message_hash(live_chain_id, safe, data_hash.as_slice())
 }
 
-/// The digest that `PQGuardBase.setRootDigest` returns. `live_chain_id` is the network's current
-/// chain ID (`block.chainid`), not the guard's `keyChainId()`.
+/// The EIP-712 digest that `PQGuardBase.setRootDigest` returns. `live_chain_id` is the network's
+/// current chain ID (`block.chainid`), not the guard's `keyChainId()`.
 #[allow(clippy::too_many_arguments)]
 pub fn set_root_digest(
     live_chain_id: U256,
@@ -107,17 +132,18 @@ pub fn set_root_digest(
     new_root: Root,
     expected_epoch: u32,
 ) -> B256 {
-    let mut encoded = [0u8; 288];
-    encoded[..32].copy_from_slice(SET_ROOT_DOMAIN.as_slice());
-    encoded[32..64].copy_from_slice(&live_chain_id.to_be_bytes::<32>());
-    encoded[76..96].copy_from_slice(safe.as_slice());
-    encoded[108..128].copy_from_slice(guard.as_slice());
-    encoded[140..160].copy_from_slice(signer.as_slice());
-    encoded[160..176].copy_from_slice(&current_root);
-    encoded[220..224].copy_from_slice(&current_epoch.to_be_bytes());
-    encoded[224..240].copy_from_slice(&new_root);
-    encoded[284..288].copy_from_slice(&expected_epoch.to_be_bytes());
-    keccak256(encoded)
+    let mut encoded = [0u8; 224];
+    encoded[..32].copy_from_slice(SET_ROOT_TYPEHASH.as_slice());
+    encoded[44..64].copy_from_slice(safe.as_slice());
+    encoded[76..96].copy_from_slice(signer.as_slice());
+    encoded[96..112].copy_from_slice(&current_root);
+    encoded[156..160].copy_from_slice(&current_epoch.to_be_bytes());
+    encoded[160..176].copy_from_slice(&new_root);
+    encoded[220..224].copy_from_slice(&expected_epoch.to_be_bytes());
+    eip712_digest(
+        pqguard_domain_separator(live_chain_id, guard),
+        keccak256(encoded),
+    )
 }
 
 /// Appends the post-quantum signatures to `safe_signatures` in ascending order of their owner
@@ -162,7 +188,20 @@ mod tests {
             SAFE_MESSAGE_TYPEHASH,
             keccak256(b"SafeMessage(bytes message)")
         );
-        assert_eq!(SET_ROOT_DOMAIN, keccak256(b"PQGuard.v1.set_root"));
+        assert_eq!(
+            PQGUARD_DOMAIN_TYPEHASH,
+            keccak256(
+                b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
+            )
+        );
+        assert_eq!(PQGUARD_NAME_HASH, keccak256(b"PQGuard"));
+        assert_eq!(PQGUARD_VERSION_HASH, keccak256(b"1"));
+        assert_eq!(
+            SET_ROOT_TYPEHASH,
+            keccak256(
+                b"SetRoot(address safe,address signer,bytes16 currentRoot,uint32 currentEpoch,bytes16 newRoot,uint32 expectedEpoch)"
+            )
+        );
     }
 
     #[test]
@@ -180,6 +219,10 @@ mod tests {
         ];
 
         assert_eq!(
+            pqguard_domain_separator(U256::from(31337), guard),
+            b256!("b43dcfc22dee58d18976b9343b7f2a91f035e888104e1c34ebda489fb1b773f9")
+        );
+        assert_eq!(
             set_root_digest(
                 U256::from(31337),
                 safe,
@@ -190,9 +233,13 @@ mod tests {
                 new_root,
                 8,
             ),
-            b256!("3375fad25b0ad85403e3fbb5281106daf7d0ab98ca61857c1b458cdd768ebde5")
+            b256!("972d31a5bc7ebc22ca67ce5b95149a407a6d4241209ed8f3c4c03f8fdd2c7016")
         );
 
+        assert_eq!(
+            pqguard_domain_separator(U256::from(u64::MAX), guard),
+            b256!("2c168b4fbf329e8542555db113b34ff985d2404a258660ff07ec406fcd9cf85d")
+        );
         assert_eq!(
             set_root_digest(
                 U256::from(u64::MAX),
@@ -204,7 +251,7 @@ mod tests {
                 new_root,
                 1,
             ),
-            b256!("17f373ea1dff9e71d4e8b477322a91ed4ebad0b96285aad824e9b699aefd20bf")
+            b256!("4bff6049e1c3f9e57b7df642c5d0575fdcdd81beb14ae8eed0461608beccbeae")
         );
     }
 
