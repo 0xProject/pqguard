@@ -134,12 +134,12 @@ mod tests {
 
     #[test]
     fn codeword_table_equals_the_verifier_constant() {
-        // `CODEWORD_TABLE` of `src/BgsCc127Verifier.sol`; codeword 0 is the last byte.
+        // `CODEWORD_TABLE` of `src/BgsCc127Verifier.sol`; codeword 0 is byte 0.
         let verifier_constant =
-            hex::decode("000000000000000000000000000000000000000000302824211814110c090502")
+            hex::decode("0205090c11141821242830000000000000000000000000000000000000000000")
                 .unwrap();
         for (index, codeword) in CODEWORD_TABLE.iter().enumerate() {
-            assert_eq!(codeword.0, verifier_constant[31 - index]);
+            assert_eq!(codeword.0, verifier_constant[index]);
 
             let sibling_steps = (1..OWNER_TREE_HEIGHT)
                 .filter(|&depth| codeword.sibling_step(depth))
