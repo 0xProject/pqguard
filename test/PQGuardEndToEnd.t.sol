@@ -63,10 +63,48 @@ contract PQGuardEndToEndTest is SafeTestBase {
         bytes16 w1RootE1 = _vecRoot("v15_w1_e1_root");
         bytes16 w0RootE2 = _vecRoot("v15_w0_e2_root");
 
-        vm.startPrank(address(safe15));
-        guard15.setRoot(wallets[0].addr, w0RootE1, 1);
-        guard15.setRoot(wallets[1].addr, w1RootE1, 1);
-        vm.stopPrank();
+        // Enrollment via signer-called setRoot with proof-of-possession signatures
+        {
+            bytes memory enrollSigW0 = _vecBytes("v15_enroll_sig_w0_e1");
+            bytes memory enrollSigW1 = _vecBytes("v15_enroll_sig_w1_e1");
+            bytes32 enrollDigestW0 = guard15.setRootDigest(wallets[0].addr, bytes16(0), 0, w0RootE1, 1);
+
+            // Safe itself cannot call setRoot
+            vm.prank(address(safe15));
+            vm.expectRevert(PQGuardBase.PermissionDenied.selector);
+            guard15.setRoot(w0RootE1, 1, enrollSigW0, "");
+
+            // Non-empty currentRootSignature when enrolling reverts UnexpectedSignature
+            vm.prank(wallets[0].addr);
+            vm.expectRevert(PQGuardBase.UnexpectedSignature.selector);
+            guard15.setRoot(w0RootE1, 1, enrollSigW0, hex"01");
+
+            // Tampered proof-of-possession signature reverts InvalidPqSignature
+            bytes memory badEnroll = bytes.concat(enrollSigW0);
+            badEnroll[100] ^= 0x01;
+            vm.prank(wallets[0].addr);
+            vm.expectRevert(
+                abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[0].addr, enrollDigestW0)
+            );
+            guard15.setRoot(w0RootE1, 1, badEnroll, "");
+
+            vm.prank(wallets[0].addr);
+            vm.expectEmit(true, true, true, true, address(guard15));
+            emit PQGuardBase.RootUpdated(wallets[0].addr, w0RootE1, 1);
+            guard15.setRoot(w0RootE1, 1, enrollSigW0, "");
+
+            vm.prank(wallets[1].addr);
+            vm.expectEmit(true, true, true, true, address(guard15));
+            emit PQGuardBase.RootUpdated(wallets[1].addr, w1RootE1, 1);
+            guard15.setRoot(w1RootE1, 1, enrollSigW1, "");
+
+            (bytes16 storedRoot0, uint32 storedEpoch0) = guard15.signerKey(wallets[0].addr);
+            assertEq(storedRoot0, w0RootE1);
+            assertEq(storedEpoch0, 1);
+            (bytes16 storedRoot1, uint32 storedEpoch1) = guard15.signerKey(wallets[1].addr);
+            assertEq(storedRoot1, w1RootE1);
+            assertEq(storedEpoch1, 1);
+        }
 
         bytes memory bumpData = abi.encodeCall(CallTarget.bump, ());
 
@@ -128,66 +166,154 @@ contract PQGuardEndToEndTest is SafeTestBase {
             vm.etch(wallets[0].addr, "");
         }
 
-        // Nonce 2: Root rotation inside a Safe transaction after a network chain-ID change
-        //          (verified under keyChainId = 31337, epoch 1; rotates wallets[0] to epoch 2).
-        //          Nonce 3 and the ERC-1271 checks below also execute on the changed live chain ID.
-        //          Also exercises v == 1 pre-approved hash for wallets[1].
+        // Root rotation via signer-called setRoot after a network chain-ID change
+        // (verified under keyChainId = 31337, digest bound to live chain ID type(uint64).max).
+        // Nonce 2, ERC-1271, and root clearing below also execute on the changed live chain ID.
         {
-            bytes memory rotateData = abi.encodeCall(PQGuardBase.setRoot, (wallets[0].addr, w0RootE2, 2));
             vm.chainId(type(uint64).max);
-            bytes32 h2 = _txHash(safe15, address(guard15), 0, rotateData, Enum.Operation.Call);
-            vm.prank(wallets[1].addr);
-            safe15.approveHash(h2);
+            bytes32 rotDigest = guard15.setRootDigest(wallets[0].addr, w0RootE1, 1, w0RootE2, 2);
+            bytes memory rotOldSig = _vecBytes("v15_rot_old_sig_w0_e1");
+            bytes memory rotNewSig = _vecBytes("v15_rot_new_sig_w0_e2");
 
-            bytes memory sigs2 = bytes.concat(
-                _signEcdsa(wallets[0], h2),
-                _signApprovedHash(wallets[1].addr),
-                _vecBytes("v15_tx2_rot_sig_w0"),
-                _vecBytes("v15_tx2_rot_sig_w1")
+            // Missing or invalid currentRootSignature reverts InvalidPqSignature
+            vm.prank(wallets[0].addr);
+            vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[0].addr, rotDigest));
+            guard15.setRoot(w0RootE2, 2, rotNewSig, "");
+
+            bytes memory badOldSig = bytes.concat(rotOldSig);
+            badOldSig[250] ^= 0x01;
+            vm.prank(wallets[0].addr);
+            vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[0].addr, rotDigest));
+            guard15.setRoot(w0RootE2, 2, rotNewSig, badOldSig);
+
+            // Missing or invalid newRootSignature reverts InvalidPqSignature
+            vm.prank(wallets[0].addr);
+            vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[0].addr, rotDigest));
+            guard15.setRoot(w0RootE2, 2, "", rotOldSig);
+
+            bytes memory badNewSig = bytes.concat(rotNewSig);
+            badNewSig[300] ^= 0x01;
+            vm.prank(wallets[0].addr);
+            vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[0].addr, rotDigest));
+            guard15.setRoot(w0RootE2, 2, badNewSig, rotOldSig);
+
+            // Swapped signatures (old as new, new as old) revert InvalidPqSignature
+            vm.prank(wallets[0].addr);
+            vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[0].addr, rotDigest));
+            guard15.setRoot(w0RootE2, 2, rotOldSig, rotNewSig);
+
+            // Signatures computed for the old chain ID (31337) revert InvalidPqSignature
+            vm.prank(wallets[0].addr);
+            vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[0].addr, rotDigest));
+            guard15.setRoot(
+                w0RootE2,
+                2,
+                _vecBytes("v15_rot_new_sig_w0_e2_wrong_chain"),
+                _vecBytes("v15_rot_old_sig_w0_e1_wrong_chain")
             );
-            assertTrue(_execSafeTx(safe15, address(guard15), 0, rotateData, Enum.Operation.Call, sigs2));
+
+            vm.prank(wallets[0].addr);
+            vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[0].addr, rotDigest));
+            guard15.setRoot(w0RootE2, 2, _vecBytes("v15_rot_new_sig_w0_e2_wrong_chain"), rotOldSig);
+
+            // Valid rotation emits RootUpdated and updates signerKey
+            vm.prank(wallets[0].addr);
+            vm.expectEmit(true, true, true, true, address(guard15));
+            emit PQGuardBase.RootUpdated(wallets[0].addr, w0RootE2, 2);
+            guard15.setRoot(w0RootE2, 2, rotNewSig, rotOldSig);
 
             (bytes16 newRoot, uint32 newEpoch) = guard15.signerKey(wallets[0].addr);
             assertEq(newRoot, w0RootE2);
             assertEq(newEpoch, 2);
         }
 
-        // Nonce 3: Old epoch-1 PQ signature is rejected; rotated epoch-2 PQ signature succeeds
+        // Nonce 2: Old epoch-1 PQ signature is rejected; rotated epoch-2 PQ signature succeeds.
+        // Also exercises v == 1 pre-approved hash for wallets[1].
         {
-            bytes32 h3 = _txHash(safe15, address(target), 0, bumpData, Enum.Operation.Call);
-            bytes memory pq1 = _vecBytes("v15_tx3_sig_w1");
+            bytes32 h2 = _txHash(safe15, address(target), 0, bumpData, Enum.Operation.Call);
+            vm.prank(wallets[1].addr);
+            safe15.approveHash(h2);
+            bytes memory pq1 = _vecBytes("v15_tx2_sig_w1");
 
             bytes memory staleSigs = bytes.concat(
-                _signEcdsa(wallets[0], h3), _signEcdsa(wallets[1], h3), _vecBytes("v15_tx3_sig_w0_e1_stale"), pq1
+                _signEcdsa(wallets[0], h2),
+                _signApprovedHash(wallets[1].addr),
+                _vecBytes("v15_tx2_sig_w0_e1_stale"),
+                pq1
             );
-            vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[0].addr, h3));
+            vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[0].addr, h2));
             _execSafeTx(safe15, address(target), 0, bumpData, Enum.Operation.Call, staleSigs);
 
-            bytes memory sigs3 = bytes.concat(
-                _signEcdsa(wallets[0], h3), _signEcdsa(wallets[1], h3), _vecBytes("v15_tx3_sig_w0_e2"), pq1
+            bytes memory sigs2 = bytes.concat(
+                _signEcdsa(wallets[0], h2), _signApprovedHash(wallets[1].addr), _vecBytes("v15_tx2_sig_w0_e2"), pq1
             );
-            assertTrue(_execSafeTx(safe15, address(target), 0, bumpData, Enum.Operation.Call, sigs3));
+            assertTrue(_execSafeTx(safe15, address(target), 0, bumpData, Enum.Operation.Call, sigs2));
             assertEq(target.count(), 3);
         }
 
         // PQ-protected ERC-1271 via paired PQFallbackHandlerOnePointFive
+        bytes32 appDigest = vm.parseJsonBytes32(vectorsJson, ".appDigest");
+        bytes32 msgHash = SafeLib.getMessageHash(safe15, abi.encode(appDigest));
+        bytes memory ercPq1 = _vecBytes("v15_erc1271_sig_w1");
         {
-            bytes32 appDigest = vm.parseJsonBytes32(vectorsJson, ".appDigest");
-            bytes32 msgHash = SafeLib.getMessageHash(safe15, abi.encode(appDigest));
             bytes memory pq0 = _vecBytes("v15_erc1271_sig_w0_e2");
-            bytes memory pq1 = _vecBytes("v15_erc1271_sig_w1");
 
             bytes memory validErc1271 =
-                bytes.concat(_signEcdsa(wallets[0], msgHash), _signEcdsa(wallets[1], msgHash), pq0, pq1);
+                bytes.concat(_signEcdsa(wallets[0], msgHash), _signEcdsa(wallets[1], msgHash), pq0, ercPq1);
             assertEq(ISignatureValidator(address(safe15)).isValidSignature(appDigest, validErc1271), bytes4(0x1626ba7e));
 
             // Flipping 1 bit in wallets[1]'s PQ signature rejects ERC-1271
-            bytes memory badPq1 = bytes.concat(pq1);
+            bytes memory badPq1 = bytes.concat(ercPq1);
             badPq1[1715] ^= 0x80;
             bytes memory badErc1271 =
                 bytes.concat(_signEcdsa(wallets[0], msgHash), _signEcdsa(wallets[1], msgHash), pq0, badPq1);
             vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[1].addr, msgHash));
             ISignatureValidator(address(safe15)).isValidSignature(appDigest, badErc1271);
+        }
+
+        // Clearing end-to-end while wallets[0] is EIP-7702 delegated
+        {
+            AlwaysValidErc1271 delegateTarget = new AlwaysValidErc1271();
+            vm.etch(wallets[0].addr, abi.encodePacked(hex"ef0100", address(delegateTarget)));
+
+            bytes32 clearDigest = guard15.setRootDigest(wallets[0].addr, w0RootE2, 2, bytes16(0), 0);
+            bytes memory clearSigW0E2 = _vecBytes("v15_clear_sig_w0_e2");
+
+            // Bad currentRootSignature reverts InvalidPqSignature
+            bytes memory badClearSig = bytes.concat(clearSigW0E2);
+            badClearSig[700] ^= 0x01;
+            vm.prank(wallets[0].addr);
+            vm.expectRevert(
+                abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[0].addr, clearDigest)
+            );
+            guard15.setRoot(bytes16(0), 0, "", badClearSig);
+
+            // Non-empty newRootSignature reverts UnexpectedSignature
+            vm.prank(wallets[0].addr);
+            vm.expectRevert(PQGuardBase.UnexpectedSignature.selector);
+            guard15.setRoot(bytes16(0), 0, hex"01", clearSigW0E2);
+
+            // Valid clear emits RootUpdated(signer, 0, 2) and preserves epoch 2
+            vm.prank(wallets[0].addr);
+            vm.expectEmit(true, true, true, true, address(guard15));
+            emit PQGuardBase.RootUpdated(wallets[0].addr, bytes16(0), 2);
+            guard15.setRoot(bytes16(0), 0, "", clearSigW0E2);
+
+            (bytes16 clearedRoot, uint32 clearedEpoch) = guard15.signerKey(wallets[0].addr);
+            assertEq(clearedRoot, bytes16(0));
+            assertEq(clearedEpoch, 2);
+
+            // Calling clear again reverts RootNotSet
+            vm.prank(wallets[0].addr);
+            vm.expectRevert(abi.encodeWithSelector(PQGuardBase.RootNotSet.selector, wallets[0].addr));
+            guard15.setRoot(bytes16(0), 0, "", clearSigW0E2);
+
+            // Cleared wallets[0] no longer needs a PQ signature for ERC-1271
+            bytes memory postClearErc1271 =
+                bytes.concat(_signEcdsa(wallets[0], msgHash), _signEcdsa(wallets[1], msgHash), ercPq1);
+            assertEq(
+                ISignatureValidator(address(safe15)).isValidSignature(appDigest, postClearErc1271), bytes4(0x1626ba7e)
+            );
         }
     }
 
@@ -197,18 +323,14 @@ contract PQGuardEndToEndTest is SafeTestBase {
         assertEq(address(safe13), vm.parseJsonAddress(vectorsJson, ".safe13"));
         assertEq(address(guard13), vm.parseJsonAddress(vectorsJson, ".guard13"));
 
-        _execTwoOwnerCall(
-            safe13,
-            wallets,
-            address(guard13),
-            abi.encodeCall(guard13.setRoot, (wallets[0].addr, _vecRoot("v13_w0_e1_root"), 1))
-        );
+        vm.prank(wallets[0].addr);
+        guard13.setRoot(_vecRoot("v13_w0_e1_root"), 1, _vecBytes("v13_enroll_sig_w0_e1"), "");
 
-        // Safe v1.3.0 execTransaction: wallets[0] with PQ root + wallets[1] with zero root
+        // Safe v1.3.0 execTransaction (nonce 2): wallets[0] with PQ root + wallets[1] with zero root
         bytes memory bumpData = abi.encodeCall(CallTarget.bump, ());
         bytes32 txHash = _txHash(safe13, address(target), 0, bumpData, Enum.Operation.Call);
         bytes memory signatures =
-            bytes.concat(_signEcdsa(wallets[0], txHash), _signEcdsa(wallets[1], txHash), _vecBytes("v13_tx3_sig_w0"));
+            bytes.concat(_signEcdsa(wallets[0], txHash), _signEcdsa(wallets[1], txHash), _vecBytes("v13_tx2_sig_w0"));
         assertTrue(_execSafeTx(safe13, address(target), 0, bumpData, Enum.Operation.Call, signatures));
         assertEq(target.count(), 1);
 
@@ -239,8 +361,8 @@ contract PQGuardEndToEndTest is SafeTestBase {
         assertEq(address(guard14), vm.parseJsonAddress(vectorsJson, ".guard14"));
 
         _installGuardAndHandler(safe14, guard14);
-        vm.prank(address(safe14));
-        guard14.setRoot(wallets[0].addr, _vecRoot("v14_w0_e1_root"), 1);
+        vm.prank(wallets[0].addr);
+        guard14.setRoot(_vecRoot("v14_w0_e1_root"), 1, _vecBytes("v14_enroll_sig_w0_e1"), "");
 
         // Safe v1.4.1 execTransaction: wallets[0] via eth_sign + real PQ sig, wallets[1] via v == 1 executor
         bytes memory bumpData = abi.encodeCall(CallTarget.bump, ());

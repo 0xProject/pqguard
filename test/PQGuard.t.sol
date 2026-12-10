@@ -53,6 +53,15 @@ contract PQGuardTest is SafeTestBase {
         }
     }
 
+    function _seedSignerKey(PQGuardBase guard, address signer, bytes16 root, uint32 epoch) private {
+        bytes32 slot = keccak256(abi.encode(signer, uint256(0)));
+        bytes32 packed = bytes32(root) | (bytes32(uint256(epoch)) << 96);
+        vm.store(address(guard), slot, packed);
+        (bytes16 storedRoot, uint32 storedEpoch) = guard.signerKey(signer);
+        assertEq(storedRoot, root);
+        assertEq(storedEpoch, epoch);
+    }
+
     function test_deployAndSanityChecks_v13_v14_v15() public {
         assertEq(type(IGuard).interfaceId, type(ITransactionGuard).interfaceId);
 
@@ -68,12 +77,7 @@ contract PQGuardTest is SafeTestBase {
         assertFalse(hasErc165);
 
         // A reinstalled v1.3.0 guard enforces the roots that were stored before its removal
-        _execTwoOwnerCall(
-            safe13L1,
-            wallets,
-            address(guard13L1),
-            abi.encodeCall(PQGuardBase.setRoot, (wallets[0].addr, bytes16(keccak256("v13-reinstall")), 1))
-        );
+        _seedSignerKey(guard13L1, wallets[0].addr, bytes16(keccak256("v13-reinstall")), 1);
         vm.prank(address(safe13L1));
         safe13L1.setGuard(address(0));
         vm.prank(address(safe13L1));
@@ -143,17 +147,17 @@ contract PQGuardTest is SafeTestBase {
         PQGuardOnePointThree guard = _deployGuardV13(wallet, SAFE_SINGLETON_FACTORY, bytes32(0));
 
         // setRoot before setGuard and with CompatibilityFallbackHandler reverts IncorrectFallbackHandler
-        vm.prank(address(wallet));
+        vm.prank(wallets[0].addr);
         vm.expectRevert(abi.encodeWithSelector(PQGuardBase.IncorrectFallbackHandler.selector, v130CompatFallback));
-        guard.setRoot(wallets[0].addr, bytes16(uint128(1)), 1);
+        guard.setRoot(bytes16(uint128(1)), 1, "", "");
 
         // Even after switching fallback handler, setRoot before setGuard reverts GuardNotInstalled
         _execTwoOwnerCall(
             wallet, wallets, address(wallet), abi.encodeCall(wallet.setFallbackHandler, (guard.fallbackHandler()))
         );
-        vm.prank(address(wallet));
+        vm.prank(wallets[0].addr);
         vm.expectRevert(PQGuardBase.GuardNotInstalled.selector);
-        guard.setRoot(wallets[0].addr, bytes16(uint128(1)), 1);
+        guard.setRoot(bytes16(uint128(1)), 1, "", "");
 
         // Install guard while CompatibilityFallbackHandler is still active
         _execTwoOwnerCall(
@@ -170,23 +174,23 @@ contract PQGuardTest is SafeTestBase {
         _execSafeTx(wallet, address(target), 0, bumpData, Enum.Operation.Call, sigsBump);
 
         // setRoot also rejects activating a key while CompatibilityFallbackHandler is set
-        vm.prank(address(wallet));
+        vm.prank(wallets[0].addr);
         vm.expectRevert(abi.encodeWithSelector(PQGuardBase.IncorrectFallbackHandler.selector, v130CompatFallback));
-        guard.setRoot(wallets[0].addr, bytes16(uint128(1)), 1);
+        guard.setRoot(bytes16(uint128(1)), 1, "", "");
 
         // Owners can recover either by setting the paired handler or by clearing the guard
         _execTwoOwnerCall(
             wallet, wallets, address(wallet), abi.encodeCall(wallet.setFallbackHandler, (guard.fallbackHandler()))
         );
-        _execTwoOwnerCall(
-            wallet,
-            wallets,
-            address(guard),
-            abi.encodeCall(PQGuardBase.setRoot, (wallets[0].addr, bytes16(uint128(1)), 1))
+        bytes32 expectedDigest = guard.setRootDigest(wallets[0].addr, bytes16(0), 0, bytes16(uint128(1)), 1);
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(
+            abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[0].addr, expectedDigest)
         );
-        (bytes16 root, uint32 epoch) = guard.signerKey(wallets[0].addr);
-        assertEq(root, bytes16(uint128(1)));
-        assertEq(epoch, 1);
+        guard.setRoot(bytes16(uint128(1)), 1, "", "");
+
+        _execTwoOwnerCall(wallet, wallets, address(target), bumpData);
+        assertEq(target.count(), 1);
 
         // Unsupported singleton installed under v1.3.0 guard still lets owners recover via setGuard(0)
         address canonicalV130L2 = _deployViaFactory(NICKS_FACTORY, bytes32(0), _artifact("v130_safe_l2"));
@@ -205,9 +209,9 @@ contract PQGuardTest is SafeTestBase {
             abi.encodeCall(wrongSingletonSafe.setGuard, (address(mismatchedGuard)))
         );
 
-        vm.prank(address(wrongSingletonSafe));
+        vm.prank(wallets[0].addr);
         vm.expectRevert(abi.encodeWithSelector(PQGuardBase.UnexpectedSingleton.selector, canonicalV130L2));
-        mismatchedGuard.setRoot(wallets[0].addr, bytes16(uint128(1)), 1);
+        mismatchedGuard.setRoot(bytes16(uint128(1)), 1, "", "");
 
         bytes32 hWrong = _txHash(wrongSingletonSafe, address(target), 0, bumpData, Enum.Operation.Call);
         bytes memory sigsWrong = bytes.concat(_signEcdsa(wallets[0], hWrong), _signEcdsa(wallets[1], hWrong));
@@ -423,98 +427,207 @@ contract PQGuardTest is SafeTestBase {
         bytes16 root1 = bytes16(keccak256("root1"));
         bytes16 root2 = bytes16(keccak256("root2"));
         bytes16 root3 = bytes16(keccak256("root3"));
-
-        // Signer EOA cannot rotate their own root directly
-        vm.prank(wallets[0].addr);
-        vm.expectRevert(PQGuardBase.PermissionDenied.selector);
-        guard.setRoot(wallets[0].addr, root1, 1);
+        bytes memory dummySig = new bytes(1716);
 
         // External attacker cannot reach setRoot through Safe's fallback handler
         vm.prank(address(safe15));
         safe15.setFallbackHandler(handler);
-        (bool fallbackCallOk,) = address(safe15).call(abi.encodeCall(PQGuardBase.setRoot, (wallets[0].addr, root1, 1)));
+        (bool fallbackCallOk,) = address(safe15).call(abi.encodeCall(PQGuardBase.setRoot, (root1, 1, "", "")));
         assertFalse(fallbackCallOk);
 
-        // Nonzero setRoot before guard installation reverts GuardNotInstalled
-        vm.prank(address(safe15));
+        // Calling setRoot before guard installation reverts GuardNotInstalled
+        vm.prank(wallets[0].addr);
         vm.expectRevert(PQGuardBase.GuardNotInstalled.selector);
-        guard.setRoot(wallets[0].addr, root1, 1);
+        guard.setRoot(root1, 1, "", "");
 
-        // Install guard before enrolling roots
+        // Install guard
         vm.prank(address(safe15));
         safe15.setGuard(address(guard));
 
-        // Zero epoch with nonzero root reverts
+        // Safe itself calling setRoot reverts PermissionDenied (Safe is not an owner of itself)
         vm.prank(address(safe15));
-        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidEpoch.selector, wallets[0].addr, 0, 0));
-        guard.setRoot(wallets[0].addr, root1, 0);
+        vm.expectRevert(PQGuardBase.PermissionDenied.selector);
+        guard.setRoot(root1, 1, "", "");
 
-        // Valid setRoot emits both root and epoch
-        vm.prank(address(safe15));
-        vm.expectEmit(true, true, true, true, address(guard));
-        emit PQGuardBase.RootUpdated(wallets[0].addr, root1, 1);
-        guard.setRoot(wallets[0].addr, root1, 1);
+        // Non-owner EOA calling setRoot reverts PermissionDenied
+        address nonOwner = makeAddr("non-owner");
+        vm.prank(nonOwner);
+        vm.expectRevert(PQGuardBase.PermissionDenied.selector);
+        guard.setRoot(root1, 1, "", "");
 
-        (bytes16 storedRoot, uint32 storedEpoch) = guard.signerKey(wallets[0].addr);
-        assertEq(storedRoot, root1);
-        assertEq(storedEpoch, 1);
-
-        // Replaying epoch 1 reverts
-        vm.prank(address(safe15));
-        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidEpoch.selector, wallets[0].addr, 1, 1));
-        guard.setRoot(wallets[0].addr, root2, 1);
-
-        // Skipping ahead (e.g. +2 or uint32.max) reverts to prevent epoch-exhaustion DoS
-        vm.prank(address(safe15));
-        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidEpoch.selector, wallets[0].addr, 1, 3));
-        guard.setRoot(wallets[0].addr, root2, 3);
-
-        vm.prank(address(safe15));
-        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidEpoch.selector, wallets[0].addr, 1, type(uint32).max));
-        guard.setRoot(wallets[0].addr, root2, type(uint32).max);
-
-        // Clearing root with nonzero epoch reverts
-        vm.prank(address(safe15));
-        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidEpoch.selector, wallets[0].addr, 1, 2));
-        guard.setRoot(wallets[0].addr, bytes16(0), 2);
-
-        // Clearing root with epoch 0 preserves high-water epoch 1
-        vm.prank(address(safe15));
-        vm.expectEmit(true, true, true, true, address(guard));
-        emit PQGuardBase.RootUpdated(wallets[0].addr, bytes16(0), 1);
-        guard.setRoot(wallets[0].addr, bytes16(0), 0);
-
-        (storedRoot, storedEpoch) = guard.signerKey(wallets[0].addr);
-        assertEq(storedRoot, bytes16(0));
-        assertEq(storedEpoch, 1);
-
-        // Re-enabling at epoch 1 still reverts; epoch 2 succeeds
-        vm.prank(address(safe15));
-        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidEpoch.selector, wallets[0].addr, 1, 1));
-        guard.setRoot(wallets[0].addr, root3, 1);
-
-        vm.prank(address(safe15));
-        guard.setRoot(wallets[0].addr, root3, 2);
-        (storedRoot, storedEpoch) = guard.signerKey(wallets[0].addr);
-        assertEq(storedRoot, root3);
-        assertEq(storedEpoch, 2);
-
-        // Real deployed contract is rejected in setRoot
+        // Real contract that IS a Safe owner calling setRoot reverts ContractSignerNotAllowed
         SimpleErc1271Signer realContract = new SimpleErc1271Signer(wallets[0].addr);
         vm.prank(address(safe15));
+        safe15.addOwnerWithThreshold(address(realContract), 2);
+        vm.prank(address(realContract));
         vm.expectRevert(abi.encodeWithSelector(PQGuardBase.ContractSignerNotAllowed.selector, address(realContract)));
-        guard.setRoot(address(realContract), root1, 1);
+        guard.setRoot(root1, 1, "", "");
 
-        // EIP-7702 delegated EOA (0xef0100 || target) IS allowed in setRoot
+        // EIP-7702 delegated EOA (0xef0100 || target) passes _isContract and reaches signature verification
         AlwaysValidErc1271 delegateTarget = new AlwaysValidErc1271();
         vm.etch(wallets[1].addr, abi.encodePacked(hex"ef0100", address(delegateTarget)));
-        vm.prank(address(safe15));
-        guard.setRoot(wallets[1].addr, root1, 1);
+        bytes32 w1Digest = guard.setRootDigest(wallets[1].addr, bytes16(0), 0, root1, 1);
+        vm.prank(wallets[1].addr);
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[1].addr, w1Digest));
+        guard.setRoot(root1, 1, "", "");
 
         // Any other 0xef-prefixed bytecode also fails closed as non-contract
         vm.etch(wallets[2].addr, hex"ef02");
-        vm.prank(address(safe15));
-        guard.setRoot(wallets[2].addr, root1, 1);
+        bytes32 w2Digest = guard.setRootDigest(wallets[2].addr, bytes16(0), 0, root1, 1);
+        vm.prank(wallets[2].addr);
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[2].addr, w2Digest));
+        guard.setRoot(root1, 1, "", "");
+
+        // Clearing when no root is set reverts RootNotSet (even with nonzero epoch or non-empty signatures)
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.RootNotSet.selector, wallets[0].addr));
+        guard.setRoot(bytes16(0), 0, "", "");
+
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.RootNotSet.selector, wallets[0].addr));
+        guard.setRoot(bytes16(0), 1, hex"01", hex"02");
+
+        // Invalid epochs on initial enrollment (0, +2) revert InvalidEpoch
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidEpoch.selector, wallets[0].addr, 0, 0));
+        guard.setRoot(root1, 0, "", "");
+
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidEpoch.selector, wallets[0].addr, 0, 2));
+        guard.setRoot(root1, 2, "", "");
+
+        // Non-empty currentRootSignature when enrolling reverts UnexpectedSignature before verification
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(PQGuardBase.UnexpectedSignature.selector);
+        guard.setRoot(root1, 1, "", hex"01");
+
+        // Empty or invalid newRootSignature on enroll reverts InvalidPqSignature
+        bytes32 enrollDigest = guard.setRootDigest(wallets[0].addr, bytes16(0), 0, root1, 1);
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[0].addr, enrollDigest));
+        guard.setRoot(root1, 1, "", "");
+
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[0].addr, enrollDigest));
+        guard.setRoot(root1, 1, dummySig, "");
+
+        // Seed active root at epoch 1 to exercise rotation and clearing checks
+        _seedSignerKey(guard, wallets[0].addr, root1, 1);
+
+        // Replaying currentEpoch or skipping ahead (+2, uint32.max) reverts InvalidEpoch
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidEpoch.selector, wallets[0].addr, 1, 1));
+        guard.setRoot(root2, 1, "", "");
+
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidEpoch.selector, wallets[0].addr, 1, 3));
+        guard.setRoot(root2, 3, "", "");
+
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidEpoch.selector, wallets[0].addr, 1, type(uint32).max));
+        guard.setRoot(root2, type(uint32).max, "", "");
+
+        // Clearing with nonzero epoch reverts InvalidEpoch
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidEpoch.selector, wallets[0].addr, 1, 2));
+        guard.setRoot(bytes16(0), 2, "", "");
+
+        // Non-empty newRootSignature when clearing reverts UnexpectedSignature before verification
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(PQGuardBase.UnexpectedSignature.selector);
+        guard.setRoot(bytes16(0), 0, hex"01", "");
+
+        // Empty or invalid currentRootSignature on rotate reverts InvalidPqSignature
+        bytes32 rotateDigest = guard.setRootDigest(wallets[0].addr, root1, 1, root2, 2);
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[0].addr, rotateDigest));
+        guard.setRoot(root2, 2, "", "");
+
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[0].addr, rotateDigest));
+        guard.setRoot(root2, 2, dummySig, dummySig);
+
+        // Empty or invalid currentRootSignature on clear reverts InvalidPqSignature
+        bytes32 clearDigest = guard.setRootDigest(wallets[0].addr, root1, 1, bytes16(0), 0);
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[0].addr, clearDigest));
+        guard.setRoot(bytes16(0), 0, "", "");
+
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[0].addr, clearDigest));
+        guard.setRoot(bytes16(0), 0, "", dummySig);
+
+        // Cleared key preserves high-water epoch 1: clearing again reverts RootNotSet, re-enrolling at
+        // epoch 1 reverts InvalidEpoch, and non-empty currentRootSignature reverts UnexpectedSignature
+        _seedSignerKey(guard, wallets[0].addr, bytes16(0), 1);
+
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.RootNotSet.selector, wallets[0].addr));
+        guard.setRoot(bytes16(0), 0, "", "");
+
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidEpoch.selector, wallets[0].addr, 1, 1));
+        guard.setRoot(root3, 1, "", "");
+
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(PQGuardBase.UnexpectedSignature.selector);
+        guard.setRoot(root3, 2, "", hex"01");
+
+        // At uint32.max, setting a nonzero root cannot wrap around to 0 or reuse uint32.max
+        _seedSignerKey(guard, wallets[0].addr, root1, type(uint32).max);
+
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidEpoch.selector, wallets[0].addr, type(uint32).max, 0));
+        guard.setRoot(root2, 0, "", "");
+
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                PQGuardBase.InvalidEpoch.selector, wallets[0].addr, type(uint32).max, type(uint32).max
+            )
+        );
+        guard.setRoot(root2, type(uint32).max, "", "");
+
+        // Clearing at uint32.max still passes epoch validation and reaches signature verification
+        bytes32 maxClearDigest = guard.setRootDigest(wallets[0].addr, root1, type(uint32).max, bytes16(0), 0);
+        vm.prank(wallets[0].addr);
+        vm.expectRevert(
+            abi.encodeWithSelector(PQGuardBase.InvalidPqSignature.selector, wallets[0].addr, maxClearDigest)
+        );
+        guard.setRoot(bytes16(0), 0, "", "");
+
+        // Verify setRootDigest matches keccak256(abi.encode(...)) using live block.chainid
+        bytes32 expectedSetRootDigest = keccak256(
+            abi.encode(
+                keccak256("PQGuard.v1.set_root"),
+                block.chainid,
+                address(safe15),
+                address(guard),
+                wallets[0].addr,
+                root1,
+                uint256(7),
+                root2,
+                uint256(8)
+            )
+        );
+        assertEq(guard.setRootDigest(wallets[0].addr, root1, 7, root2, 8), expectedSetRootDigest);
+
+        vm.chainId(type(uint64).max);
+        bytes32 expectedForkDigest = keccak256(
+            abi.encode(
+                keccak256("PQGuard.v1.set_root"),
+                uint256(type(uint64).max),
+                address(safe15),
+                address(guard),
+                wallets[0].addr,
+                root1,
+                uint256(7),
+                root2,
+                uint256(8)
+            )
+        );
+        assertEq(guard.setRootDigest(wallets[0].addr, root1, 7, root2, 8), expectedForkDigest);
+        assertTrue(expectedForkDigest != expectedSetRootDigest);
     }
 
     function test_eip7702DelegatedEoaCannotBypassPqGuardViaV0() public {
@@ -522,9 +635,8 @@ contract PQGuardTest is SafeTestBase {
         PQGuardOnePointFive guard = _deployGuardV15(safe15, bytes32(uint256(30)));
         _installGuardAndHandler(safe15, guard);
 
-        // Register PQ root for wallets[0]
-        vm.prank(address(safe15));
-        guard.setRoot(wallets[0].addr, bytes16(keccak256("alice-pq-root")), 1);
+        // Seed PQ root for wallets[0]
+        _seedSignerKey(guard, wallets[0].addr, bytes16(keccak256("alice-pq-root")), 1);
 
         // Attacker breaks wallets[0]'s ECDSA key and installs an EIP-7702 delegate returning ERC-1271 magic
         AlwaysValidErc1271 evilDelegate = new AlwaysValidErc1271();
@@ -566,9 +678,8 @@ contract PQGuardTest is SafeTestBase {
         PQGuardOnePointFive guard = _deployGuardV15(safe15, bytes32(uint256(40)));
         _installGuardAndHandler(safe15, guard);
 
-        // Set a PQ root while cfContract is still undeployed
-        vm.prank(address(safe15));
-        guard.setRoot(cfContract, bytes16(keccak256("accidental")), 1);
+        // Seed a PQ root while cfContract is still undeployed
+        _seedSignerKey(guard, cfContract, bytes16(keccak256("accidental")), 1);
 
         // Deploy cfContract at its counterfactual address
         address deployed = _deployViaFactory(SAFE_SINGLETON_FACTORY, salt, contractInit);
@@ -594,10 +705,11 @@ contract PQGuardTest is SafeTestBase {
         PQGuardOnePointFive guard = _deployGuardV15(safe15, bytes32(uint256(50)));
         _installGuardAndHandler(safe15, guard);
 
+        _seedSignerKey(guard, wallets[0].addr, bytes16(keccak256("r0")), 1);
+        _seedSignerKey(guard, wallets[1].addr, bytes16(keccak256("r1")), 1);
+        _seedSignerKey(guard, wallets[2].addr, bytes16(keccak256("r2")), 1);
+
         vm.startPrank(address(safe15));
-        guard.setRoot(wallets[0].addr, bytes16(keccak256("r0")), 1);
-        guard.setRoot(wallets[1].addr, bytes16(keccak256("r1")), 1);
-        guard.setRoot(wallets[2].addr, bytes16(keccak256("r2")), 1);
         TestModule module = new TestModule();
         safe15.enableModule(address(module));
         vm.stopPrank();
@@ -641,8 +753,7 @@ contract PQGuardTest is SafeTestBase {
         assertEq(ISignatureValidator(address(safe15)).isValidSignature(appDigest, ""), bytes4(0x1626ba7e));
 
         // Once PQ root is set on wallets[0], ECDSA-only ERC-1271 signature fails
-        vm.prank(address(safe15));
-        guard15.setRoot(wallets[0].addr, bytes16(keccak256("pq-erc1271")), 1);
+        _seedSignerKey(guard15, wallets[0].addr, bytes16(keccak256("pq-erc1271")), 1);
         bytes32 msgHash = SafeLib.getMessageHash(safe15, abi.encode(keccak256("other-digest")));
         bytes memory ecdsaOnly = bytes.concat(_signEcdsa(wallets[0], msgHash), _signEcdsa(wallets[1], msgHash));
         vm.expectRevert(abi.encodeWithSelector(PQGuardBase.InvalidSignatureLength.selector, 130, 130 + 1716));
@@ -682,8 +793,7 @@ contract PQGuardTest is SafeTestBase {
         PQGuardOnePointFive guard = _deployGuardV15(safe15, bytes32(uint256(70)));
         _installGuardAndHandler(safe15, guard);
 
-        vm.prank(address(safe15));
-        guard.setRoot(wallets[0].addr, bytes16(keccak256("edge-root")), 1);
+        _seedSignerKey(guard, wallets[0].addr, bytes16(keccak256("edge-root")), 1);
 
         bytes32 digest = keccak256("edge-digest");
 

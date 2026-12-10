@@ -2,18 +2,18 @@
 
 `pqguard` is a post-quantum transaction guard and `ERC-1271` fallback handler for Safe{Wallet} smart accounts (versions `v1.3.0`, `v1.4.1`, and `v1.5.0`), paired with a Rust off-chain signer.
 
-Every non-contract Safe owner enrolled in the guard must supply a `BGS-CC-127` hash-based few-time signature (Ren and Yu, [ePrint 2026/2502](https://eprint.iacr.org/2026/2502), instantiated over Ethereum `Keccak-256` at `127`-bit query-step security) alongside their standard Safe signature. Because root registration and rotation happen only through Safe transactions (`onlySafe`), an adversary who recovers every owner's ECDSA private key cannot execute transactions, forge `ERC-1271` messages, or overwrite post-quantum roots.
+Every Safe owner that is not a contract and has a registered root in the guard supplies a `BGS-CC-127` hash-based few-time signature (Ren and Yu, [ePrint 2026/2502](https://eprint.iacr.org/2026/2502), instantiated over Ethereum `Keccak-256` at `127`-bit query-step security) alongside their standard Safe signature. Each owner enrolls, rotates, or clears their own post-quantum root by calling `guard.setRoot(...)` directly from their own address with a `BGS-CC-127` proof of possession signature under the new root (and an authorizing signature under the current root when rotating or clearing). Because every change to an enrolled root requires a signature under the current post-quantum root, an attacker who recovers every owner's ECDSA private key cannot execute transactions, forge `ERC-1271` messages, or overwrite or clear an enrolled root.
 
 ## Repository Map
 
 - `src/BgsCc127Verifier.sol`: `BGS-CC-127` verifier library (`1,716`-byte signatures, `181` `Keccak-256` calls for each signature). Its header comment is the complete definition of the scheme: the key structure, every hash input, and the signature layout. The `179` tree hashes run in inline `memory-safe` assembly that writes only to scratch space (`0x00..0x3f`).
 - `src/PQGuard.sol`:
-  - `PQGuardBase`: guard for one Safe with `immutable safe`, `immutable fallbackHandler`, and `immutable keyChainId`. It stores each signer's `128`-bit root and `32`-bit epoch in one storage slot (`PackedSignerKey`), requires each new root to raise the epoch by exactly `1`, and verifies the `BGS-CC-127` signatures at the end of Safe's `signatures` bytes.
+  - `PQGuardBase`: guard for one Safe with `immutable safe`, `immutable fallbackHandler`, and `immutable keyChainId`. It stores each signer's `128`-bit root and `32`-bit epoch in one storage slot (`PackedSignerKey`), requires each new root to raise the epoch by exactly `1`, verifies `BGS-CC-127` signatures over `setRootDigest` when an owner calls `setRoot` directly, and verifies the `BGS-CC-127` signatures at the end of Safe's `signatures` bytes.
   - `PQGuardOnePointThree`, `PQGuardOnePointFourPointOne`, `PQGuardOnePointFive`: the guards for each Safe version. Each one fixes the `CREATE2` addresses of that version's `Safe` and `SafeL2` singletons, the accepted `SafeProxy` code hashes, and the accepted fallback handlers.
-- `src/PQFallbackHandler.sol`: fallback handlers without state that inherit Safe's `TokenCallbackHandler` and `ISignatureValidator`. A handler answers `ERC-1271` requests by calling both `safe.checkSignatures` and the guard's `verifySignatures`. Each Safe version has its own handler (`PQFallbackHandlerOnePointThree`, `PQFallbackHandlerOnePointFourPointOne`, `PQFallbackHandlerOnePointFive`), which passes to a signatory that is a contract the same bytes as Safe's `CompatibilityFallbackHandler` of that version, so a contract signature is valid under the paired handler exactly when it is valid under Safe's handler. Each handler also has the `simulate` function of Safe's handler, which gas estimation tools call through the Safe. It is a separate contract from the guard so that Safe's `FallbackManager` cannot forward an external call to `PQGuard.setRoot`. The guard accepts no other `ERC-1271` handler: Safe's `CompatibilityFallbackHandler` would accept a message with ECDSA signatures alone.
+- `src/PQFallbackHandler.sol`: fallback handlers without state that inherit Safe's `TokenCallbackHandler` and `ISignatureValidator`. A handler answers `ERC-1271` requests by calling both `safe.checkSignatures` and the guard's `verifySignatures`. Each Safe version has its own handler (`PQFallbackHandlerOnePointThree`, `PQFallbackHandlerOnePointFourPointOne`, `PQFallbackHandlerOnePointFive`), which passes to a signatory that is a contract the same bytes as Safe's `CompatibilityFallbackHandler` of that version, so a contract signature is valid under the paired handler exactly when it is valid under Safe's handler. Each handler also has the `simulate` function of Safe's handler, which gas estimation tools call through the Safe. It is a separate contract from the guard so that Safe's `FallbackManager` cannot forward an external call to the guard's `onlySafe` hooks (`checkTransaction` and `checkAfterExecution`), and so the guard's bytecode stays focused on signature verification. The guard accepts no other `ERC-1271` handler: Safe's `CompatibilityFallbackHandler` would accept a message with ECDSA signatures alone.
 - `src/SafeLib.sol`: Safe EIP-712 transaction and message hashing, and readers for the Safe's guard, fallback handler, and singleton.
 - `test/`: unit tests (`PQGuard.t.sol`) and Rust-to-Solidity cross-verification tests (`PQGuardEndToEnd.t.sol`) running against locally compiled Safe `v1.3.0`, `v1.4.1`, and `v1.5.0` bytecode (`test/fixtures/safe-artifacts.json`) and real Rust-generated signatures (`test/fixtures/pq-vectors.json`).
-- `signer/`: `pqguard-signer` Rust library and CLI (`alloy-primitives` with `asm-keccak`, `rayon`, `subtle`, `zeroize`). It derives the secrets of each key from a `32`-byte master seed and the key's chain ID, Safe, guard, signer, and epoch; builds a bucket cache file (about `64` KB of values that are not secret; the signer trusts the file after it checks the file against the root that you pass, so keep the file where only you can write); and signs digests of Safe transactions and `ERC-1271` messages.
+- `signer/`: `pqguard-signer` Rust library and CLI (`alloy-primitives` with `asm-keccak`, `rayon`, `subtle`, `zeroize`). It derives the secrets of each key from a `32`-byte master seed and the key's chain ID, Safe, guard, signer, and epoch; builds a bucket cache file (about `64` KB of values that are not secret; the signer trusts the file after it checks the file against the root that you pass, so keep the file where only you can write); computes `setRoot` digests; and signs digests of Safe transactions, `ERC-1271` messages, and `setRoot` updates.
 - `analysis/`: Python scripts (`security_bounds.py` and `verify_bounds.py`) that compute the exact average coverage security of `BGS-CC-127` out to `65,536` signatures and certify the provable upper bound on the probability that an individual key drops below `127` bits at `256` signatures.
 
 ## Parameter Choice (`BGS-CC-127`)
@@ -69,7 +69,7 @@ Deploy guards through the same canonical `CREATE2` factory that deployed the Saf
 2. In one Safe batch (or separate transactions in order):
    - Call `safe.setFallbackHandler(guard.fallbackHandler())` (or `address(0)`, or Safe `v1.5.0`'s canonical `TokenCallbackHandler` if `ERC-1271` is not needed).
    - Call `safe.setGuard(address(guard))`. Safe `v1.4.1` and `v1.5.0` call the guard's `supportsInterface` inside `setGuard`. If the Safe's singleton or fallback handler is not acceptable, that call reverts with `UnexpectedSingleton` or `IncorrectFallbackHandler`, and `setGuard` reverts with the same error. Safe `v1.3.0` does not call `supportsInterface`. `PQGuardOnePointThree` has no such function, so `setGuard` of Safe `v1.4.1` and `v1.5.0` reverts for it (without revert data).
-   - Call `guard.setRoot(owner, root, 1)` from the Safe for each owner to enroll. A nonzero root requires `guard` to be installed on `safe`, a supported singleton, and an allowed fallback handler.
+3. Each Safe owner that is not a contract builds their epoch `1` key, computes the `setRoot` digest with `pqguard-signer set-root-digest` (or `guard.setRootDigest(...)`), signs that digest with the epoch `1` key, and calls `guard.setRoot(root, 1, newRootSig, "")` from their own address. Every `setRoot` call requires `guard` to be installed on `safe`, a supported singleton, and an allowed fallback handler.
 
 If the owners of a Safe `v1.3.0` install `PQGuardOnePointThree` while another fallback handler or an unsupported singleton is configured, `setRoot` and ordinary transactions revert. A Safe transaction that calls `setGuard(address(0))` always passes `checkAfterExecution` and removes the guard. If only the fallback handler is wrong, a Safe transaction that calls `setFallbackHandler(...)` with an allowed handler also passes.
 
@@ -86,13 +86,19 @@ pqguard-signer build-cache \
 # 2. Check a cache file against the root that the guard stores
 pqguard-signer verify-cache --cache owner-ep1.cache --expect-root "$ROOT"
 
-# 3. Sign a Safe transaction or ERC-1271 message digest (optionally appending to Safe signatures)
+# 3. Compute the digest for enrolling, rotating, or clearing a root via guard.setRoot(...)
+#    (omit --current-root/--current-epoch for initial enrollment; omit --new-root/--expected-epoch to clear)
+pqguard-signer set-root-digest \
+  --live-chain-id "$LIVE_CHAIN_ID" --safe "$SAFE" --guard "$GUARD" --signer "$OWNER" \
+  --new-root "$ROOT" --expected-epoch 1
+
+# 4. Sign a Safe transaction, ERC-1271 message, or setRoot digest (optionally appending to Safe signatures)
 pqguard-signer sign \
   --chain-id "$KEY_CHAIN_ID" --safe "$SAFE" --guard "$GUARD" --signer "$OWNER" \
   --epoch 1 --cache owner-ep1.cache --expect-root "$ROOT" \
   --digest "$DIGEST" --append-to "$SAFE_SIGS"
 
-# 4. Verify a 1,716-byte signature off-chain
+# 5. Verify a 1,716-byte signature off-chain
 pqguard-signer verify \
   --chain-id "$KEY_CHAIN_ID" --safe "$SAFE" --guard "$GUARD" --signer "$OWNER" \
   --epoch 1 --root "$ROOT" --digest "$DIGEST" --signature "$PQ_SIG"

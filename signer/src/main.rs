@@ -9,8 +9,8 @@ use clap::{Args, Parser, Subcommand};
 use zeroize::Zeroizing;
 
 use pqguard_signer::{
-    append_pq_signatures, verify_signature, BucketCache, MasterSeed, SignerError, SigningContext,
-    SyncedSigner,
+    append_pq_signatures, set_root_digest, verify_signature, BucketCache, MasterSeed, SignerError,
+    SigningContext, SyncedSigner,
 };
 
 const DEFAULT_SEED_ENV: &str = "PQGUARD_MASTER_SEED";
@@ -81,6 +81,34 @@ enum Command {
         /// Safe signature bytes (hex) to which the 1,716-byte signature is appended.
         #[arg(long)]
         append_to: Option<Bytes>,
+    },
+
+    /// Compute the digest that PQGuardBase.setRootDigest returns.
+    SetRootDigest {
+        /// The network's current chain ID (block.chainid).
+        #[arg(long)]
+        live_chain_id: U256,
+        /// Address of the Safe.
+        #[arg(long)]
+        safe: Address,
+        /// Address of the guard.
+        #[arg(long)]
+        guard: Address,
+        /// Address of the Safe owner calling setRoot.
+        #[arg(long)]
+        signer: Address,
+        /// The 16-byte root currently stored by the guard (hex).
+        #[arg(long, default_value_t = FixedBytes::ZERO)]
+        current_root: FixedBytes<16>,
+        /// The epoch currently stored by the guard.
+        #[arg(long, default_value_t = 0)]
+        current_epoch: u32,
+        /// The 16-byte new root to store, or 16 zero bytes to clear (hex).
+        #[arg(long, default_value_t = FixedBytes::ZERO)]
+        new_root: FixedBytes<16>,
+        /// The expected epoch argument to setRoot.
+        #[arg(long, default_value_t = 0)]
+        expected_epoch: u32,
     },
 
     /// Verify a 1,716-byte signature.
@@ -280,6 +308,29 @@ fn run() -> Result<(), SignerError> {
                 None => signature.as_slice().to_vec(),
             };
             println!("0x{}", hex::encode(output));
+        }
+
+        Command::SetRootDigest {
+            live_chain_id,
+            safe,
+            guard,
+            signer,
+            current_root,
+            current_epoch,
+            new_root,
+            expected_epoch,
+        } => {
+            let digest = set_root_digest(
+                live_chain_id,
+                safe,
+                guard,
+                signer,
+                current_root.0,
+                current_epoch,
+                new_root.0,
+                expected_epoch,
+            );
+            println!("{digest}");
         }
 
         Command::Verify {

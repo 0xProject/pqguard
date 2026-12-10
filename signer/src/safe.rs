@@ -4,7 +4,7 @@
 use alloy_primitives::{b256, keccak256, Address, B256, U256};
 
 use crate::error::SignerError;
-use crate::params::{Signature, SIGNATURE_LEN};
+use crate::params::{Root, Signature, SIGNATURE_LEN};
 
 /// `keccak256("EIP712Domain(uint256 chainId,address verifyingContract)")`
 const DOMAIN_SEPARATOR_TYPEHASH: B256 =
@@ -17,6 +17,10 @@ const SAFE_TX_TYPEHASH: B256 =
 /// `keccak256("SafeMessage(bytes message)")`
 const SAFE_MESSAGE_TYPEHASH: B256 =
     b256!("60b3cbf8b4a223d68d641b3b6ddf9a298e7f33710cf3d3a9d1146b5a6150fbca");
+
+/// `keccak256("PQGuard.v1.set_root")`
+const SET_ROOT_DOMAIN: B256 =
+    b256!("babd6a3c8976c392befcf398f7dcec90fc0db6292b55f9106ae5d533e9db4b90");
 
 pub const SAFE_OP_CALL: u8 = 0;
 pub const SAFE_OP_DELEGATE_CALL: u8 = 1;
@@ -90,6 +94,32 @@ pub fn safe_erc1271_hash(live_chain_id: U256, safe: Address, data_hash: B256) ->
     safe_message_hash(live_chain_id, safe, data_hash.as_slice())
 }
 
+/// The digest that `PQGuardBase.setRootDigest` returns. `live_chain_id` is the network's current
+/// chain ID (`block.chainid`), not the guard's `keyChainId()`.
+#[allow(clippy::too_many_arguments)]
+pub fn set_root_digest(
+    live_chain_id: U256,
+    safe: Address,
+    guard: Address,
+    signer: Address,
+    current_root: Root,
+    current_epoch: u32,
+    new_root: Root,
+    expected_epoch: u32,
+) -> B256 {
+    let mut encoded = [0u8; 288];
+    encoded[..32].copy_from_slice(SET_ROOT_DOMAIN.as_slice());
+    encoded[32..64].copy_from_slice(&live_chain_id.to_be_bytes::<32>());
+    encoded[76..96].copy_from_slice(safe.as_slice());
+    encoded[108..128].copy_from_slice(guard.as_slice());
+    encoded[140..160].copy_from_slice(signer.as_slice());
+    encoded[160..176].copy_from_slice(&current_root);
+    encoded[220..224].copy_from_slice(&current_epoch.to_be_bytes());
+    encoded[224..240].copy_from_slice(&new_root);
+    encoded[284..288].copy_from_slice(&expected_epoch.to_be_bytes());
+    keccak256(encoded)
+}
+
 /// Appends the post-quantum signatures to `safe_signatures` in ascending order of their owner
 /// addresses, the order in which the guard reads them.
 pub fn append_pq_signatures(
@@ -131,6 +161,50 @@ mod tests {
         assert_eq!(
             SAFE_MESSAGE_TYPEHASH,
             keccak256(b"SafeMessage(bytes message)")
+        );
+        assert_eq!(SET_ROOT_DOMAIN, keccak256(b"PQGuard.v1.set_root"));
+    }
+
+    #[test]
+    fn set_root_digest_matches_solidity_abi_encoding() {
+        let safe = address!("78c634A3587eeb3c34E870DeEb0bDD94306C423F");
+        let guard = address!("1111111111111111111111111111111111111111");
+        let signer = address!("2222222222222222222222222222222222222222");
+        let current_root = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+            0x0f, 0x10,
+        ];
+        let new_root = [
+            0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87, 0x78, 0x69, 0x5a, 0x4b, 0x3c, 0x2d,
+            0x1e, 0x0f,
+        ];
+
+        assert_eq!(
+            set_root_digest(
+                U256::from(31337),
+                safe,
+                guard,
+                signer,
+                current_root,
+                7,
+                new_root,
+                8,
+            ),
+            b256!("3375fad25b0ad85403e3fbb5281106daf7d0ab98ca61857c1b458cdd768ebde5")
+        );
+
+        assert_eq!(
+            set_root_digest(
+                U256::from(u64::MAX),
+                safe,
+                guard,
+                signer,
+                [0u8; 16],
+                0,
+                new_root,
+                1,
+            ),
+            b256!("17f373ea1dff9e71d4e8b477322a91ed4ebad0b96285aad824e9b699aefd20bf")
         );
     }
 

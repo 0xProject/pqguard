@@ -5,8 +5,8 @@ use std::process::{Command, Output, Stdio};
 
 use alloy_primitives::{keccak256, Address, B256, U256};
 use pqguard_signer::{
-    safe_erc1271_hash, safe_tx_hash, verify_signature, BucketCache, MasterSeed, Signature,
-    SignerError, SigningContext, SyncedSigner, SAFE_OP_CALL, SIGNATURE_LEN,
+    safe_erc1271_hash, safe_tx_hash, set_root_digest, verify_signature, BucketCache, MasterSeed,
+    Signature, SignerError, SigningContext, SyncedSigner, SAFE_OP_CALL, SIGNATURE_LEN,
 };
 
 const SEED_HEX: &str = "0x11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
@@ -390,4 +390,76 @@ fn cli_refuses_to_replace_other_files(directory: &TestDirectory) {
         .unwrap();
     assert!(!output.status.success());
     assert_eq!(fs::read_to_string(&seed_file).unwrap().trim(), SEED_HEX);
+}
+
+#[test]
+fn cli_set_root_digest() {
+    let new_root = [0xab; 16];
+    let current_root = [0xcd; 16];
+
+    let enroll = Command::new(env!("CARGO_BIN_EXE_pqguard-signer"))
+        .args([
+            "set-root-digest",
+            "--live-chain-id",
+            &CHAIN_ID.to_string(),
+            "--safe",
+            &SAFE.to_string(),
+            "--guard",
+            &GUARD.to_string(),
+            "--signer",
+            &SIGNER.to_string(),
+            "--new-root",
+            &hex(&new_root),
+            "--expected-epoch",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        stdout(&enroll),
+        set_root_digest(
+            U256::from(CHAIN_ID),
+            SAFE,
+            GUARD,
+            SIGNER,
+            [0u8; 16],
+            0,
+            new_root,
+            1
+        )
+        .to_string()
+    );
+
+    let clear = Command::new(env!("CARGO_BIN_EXE_pqguard-signer"))
+        .args([
+            "set-root-digest",
+            "--live-chain-id",
+            &u64::MAX.to_string(),
+            "--safe",
+            &SAFE.to_string(),
+            "--guard",
+            &GUARD.to_string(),
+            "--signer",
+            &SIGNER.to_string(),
+            "--current-root",
+            &hex(&current_root),
+            "--current-epoch",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        stdout(&clear),
+        set_root_digest(
+            U256::from(u64::MAX),
+            SAFE,
+            GUARD,
+            SIGNER,
+            current_root,
+            2,
+            [0u8; 16],
+            0
+        )
+        .to_string()
+    );
 }

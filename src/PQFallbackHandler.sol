@@ -22,12 +22,13 @@ interface IPQGuardVerifier {
 ///
 /// Why this contract is separate from PQGuard
 /// ------------------------------------------
-/// Safe's `FallbackManager` forwards every unrecognized call sent to the Safe straight to the
-/// configured fallback handler with `msg.sender == address(safe)` (appending the 20-byte original
-/// caller to calldata). Installing `PQGuard` itself as the fallback handler would let any external
-/// caller invoke `PQGuard.setRoot` through the Safe and satisfy `onlySafe`. This handler is a
-/// separate contract without storage, and the only function of the guard that it calls is the
-/// read-only `verifySignatures`, so no call through the Safe's fallback reaches `setRoot`.
+/// Safe's `FallbackManager` forwards every unrecognized call sent to the Safe to the configured
+/// fallback handler with `msg.sender == address(safe)` (appending the 20-byte original caller to
+/// calldata). Keeping this handler separate from `PQGuard` ensures no external call through the
+/// Safe's fallback can reach `onlySafe` guard hooks (`checkTransaction` and
+/// `checkAfterExecution`), and keeps the guard's bytecode focused on signature verification. This
+/// handler has no storage, and the only function of the guard that it calls is the read-only
+/// `verifySignatures`.
 ///
 /// ERC-1271 call flow
 /// ------------------

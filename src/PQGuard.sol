@@ -90,12 +90,16 @@ contract EvmVersionDummy {
 ///      `_verifySignatures`). After execution, `checkAfterExecution` requires the Safe to use a
 ///      supported singleton and an allowed fallback handler, unless the transaction removed this
 ///      guard from the Safe.
-///   2. Root registration (`setRoot`):
-///      Only the Safe can call `setRoot`, so the holder of a signatory's ECDSA key cannot change
-///      that signatory's root. A nonzero root requires this guard to be installed on the Safe and
-///      the Safe to pass `_checkSafeConfiguration`. Safe v1.3.0 does not query a guard when it
-///      installs one, so on that version this is the first point at which the configuration is
-///      checked.
+///   2. Root registration, rotation, and clearing (`setRoot`):
+///      Each owner of `safe` that is not a contract calls `setRoot` from its own address. The call
+///      requires `safe` to pass `_checkSafeConfiguration` and to have this guard installed. Safe
+///      v1.3.0 does not query a guard when it installs one, so on that version this is the first
+///      point at which the configuration is checked. Every call verifies `BGS-CC-127` signatures
+///      over `setRootDigest`, which binds `block.chainid`, `safe`, this guard, the caller, the
+///      stored root and epoch, and the requested root and epoch. Setting a nonzero root requires a
+///      signature under the new root and epoch (`currentEpoch + 1`). Replacing or clearing a
+///      nonzero root also requires a signature under the current root and epoch, so an attacker
+///      with the owner's ECDSA key cannot overwrite or clear a registered root.
 ///   3. `ERC-1271` message validation (`PQFallbackHandler` calls `verifySignatures`):
 ///      Safe's `CompatibilityFallbackHandler` calls `safe.checkSignatures` and never calls a
 ///      guard, so it would accept a message with ECDSA signatures alone. `_isAllowedFallback`
@@ -135,9 +139,10 @@ abstract contract PQGuardBase is IGuard, IPQGuardVerifier {
 
     error PermissionDenied();
     error GuardNotInstalled();
-    error InvalidSigner(address signer);
     error ContractSignerNotAllowed(address signer);
     error InvalidEpoch(address signer, uint32 currentEpoch, uint32 providedEpoch);
+    error RootNotSet(address signer);
+    error UnexpectedSignature();
     error InvalidThreshold();
     /// @dev `signatures` has `actual` bytes, and the static parts, the `v == 0` payloads and the
     ///      required post-quantum signatures need `minimum` bytes.
@@ -177,6 +182,9 @@ abstract contract PQGuardBase is IGuard, IPQGuardVerifier {
         0xd7d408ebcd99b2b70be43e20253d6d92a8ea8fab29bd3be7f55b10032331fb4c;
     bytes32 internal constant _SAFE_PROXY_1_5_CODEHASH =
         0x4e381985ca68b3e5d27b4425fa581c19cf33146d3f887a3cfca96f55528ea46f;
+
+    /// @dev Domain separator of `setRootDigest`.
+    bytes32 internal constant SET_ROOT_DOMAIN = keccak256("PQGuard.v1.set_root");
 
     /// @dev `keccak256(type(EvmVersionDummy).creationCode)` under solc 0.8.39, London EVM, via-IR, runs = 999,999.
     bytes32 internal constant _EVM_VERSION_DUMMY_INITHASH =
@@ -243,29 +251,68 @@ abstract contract PQGuardBase is IGuard, IPQGuardVerifier {
         return (packed.root(), packed.epoch());
     }
 
-    /// @notice Sets, replaces, or clears the BGS-CC-127 root of `signer`.
-    /// @dev A nonzero `newRoot` requires `expectedEpoch == currentEpoch + 1`. The epoch is part of
-    ///      the key derivation, so the signer must know the epoch before it can compute the root,
-    ///      and a transaction that was signed for an earlier epoch cannot store its root later.
-    ///      Steps of exactly 1 keep the 32-bit epoch from being exhausted by one call. Clearing
-    ///      (`newRoot == 0`) requires `expectedEpoch == 0` and keeps the stored epoch, so the next
-    ///      nonzero root still gets a new epoch.
-    function setRoot(address signer, bytes16 newRoot, uint32 expectedEpoch) external onlySafe {
-        if (signer == address(0)) {
-            revert InvalidSigner(signer);
+    /// @notice Returns the digest that a signer signs to register, replace, or clear its root.
+    /// @dev Binds `block.chainid` so a signed root update cannot be replayed after a chain ID
+    ///      change. Key derivation still uses `keyChainId`.
+    function setRootDigest(
+        address signer,
+        bytes16 currentRoot,
+        uint32 currentEpoch,
+        bytes16 newRoot,
+        uint32 expectedEpoch
+    ) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                SET_ROOT_DOMAIN,
+                block.chainid,
+                address(safe),
+                address(this),
+                signer,
+                currentRoot,
+                uint256(currentEpoch),
+                newRoot,
+                uint256(expectedEpoch)
+            )
+        );
+    }
+
+    /// @notice Sets, replaces, or clears the BGS-CC-127 root of `msg.sender`.
+    /// @dev A nonzero `newRoot` requires `expectedEpoch == currentEpoch + 1` and a valid
+    ///      `newRootSignature` under `(newRoot, expectedEpoch)`. The epoch is part of key
+    ///      derivation, so the signer must know the epoch before it can compute the root, and steps
+    ///      of exactly 1 keep the 32-bit epoch from being exhausted by one call. Clearing
+    ///      (`newRoot == 0`) requires an active root, `expectedEpoch == 0`, and an empty
+    ///      `newRootSignature`; it keeps the stored epoch so the next nonzero root still gets a new
+    ///      epoch. Any change to an active root requires a valid `currentRootSignature` under
+    ///      `(currentRoot, currentEpoch)`; setting a root when none is stored requires an empty
+    ///      `currentRootSignature`.
+    function setRoot(
+        bytes16 newRoot,
+        uint32 expectedEpoch,
+        bytes calldata newRootSignature,
+        bytes calldata currentRootSignature
+    ) external {
+        address signer = msg.sender;
+        ISafe safe_ = safe;
+        // `_checkSafeConfiguration` reads the singleton from the proxy's own code first. The
+        // `getGuard` and `isOwner` calls below run singleton code, which is trusted only after that
+        // check.
+        _checkSafeConfiguration(safe_);
+        if (safe_.getGuard() != address(this)) {
+            revert GuardNotInstalled();
         }
-        uint32 currentEpoch = _signerKeys[signer].epoch();
+        if (!safe_.isOwner(signer)) {
+            revert PermissionDenied();
+        }
+        if (_isContract(signer)) {
+            revert ContractSignerNotAllowed(signer);
+        }
+
+        PackedSignerKey packed = _signerKeys[signer];
+        bytes16 currentRoot = packed.root();
+        uint32 currentEpoch = packed.epoch();
+
         if (newRoot != bytes16(0)) {
-            ISafe safe_ = safe;
-            // `_checkSafeConfiguration` reads the singleton from the proxy's own code first. The
-            // `getGuard` call below runs singleton code, which is trusted only after that check.
-            _checkSafeConfiguration(safe_);
-            if (safe_.getGuard() != address(this)) {
-                revert GuardNotInstalled();
-            }
-            if (_isContract(signer)) {
-                revert ContractSignerNotAllowed(signer);
-            }
             uint256 nextEpoch;
             unchecked {
                 nextEpoch = uint256(currentEpoch) + 1;
@@ -273,12 +320,31 @@ abstract contract PQGuardBase is IGuard, IPQGuardVerifier {
             if (uint256(expectedEpoch) != nextEpoch) {
                 revert InvalidEpoch(signer, currentEpoch, expectedEpoch);
             }
-            _signerKeys[signer] = PackedSignerKeyLib.pack(newRoot, expectedEpoch);
-            emit RootUpdated(signer, newRoot, expectedEpoch);
         } else {
+            if (currentRoot == bytes16(0)) {
+                revert RootNotSet(signer);
+            }
             if (expectedEpoch != 0) {
                 revert InvalidEpoch(signer, currentEpoch, expectedEpoch);
             }
+        }
+
+        if (currentRoot == bytes16(0) && currentRootSignature.length != 0) {
+            revert UnexpectedSignature();
+        }
+        if (newRoot == bytes16(0) && newRootSignature.length != 0) {
+            revert UnexpectedSignature();
+        }
+
+        bytes32 digest = setRootDigest(signer, currentRoot, currentEpoch, newRoot, expectedEpoch);
+        if (currentRoot != bytes16(0)) {
+            _verifySignerSignature(safe_, signer, currentRoot, currentEpoch, digest, currentRootSignature);
+        }
+        if (newRoot != bytes16(0)) {
+            _verifySignerSignature(safe_, signer, newRoot, expectedEpoch, digest, newRootSignature);
+            _signerKeys[signer] = PackedSignerKeyLib.pack(newRoot, expectedEpoch);
+            emit RootUpdated(signer, newRoot, expectedEpoch);
+        } else {
             _signerKeys[signer] = PackedSignerKeyLib.pack(bytes16(0), currentEpoch);
             emit RootUpdated(signer, bytes16(0), currentEpoch);
         }
@@ -351,6 +417,22 @@ abstract contract PQGuardBase is IGuard, IPQGuardVerifier {
     function _requireLength(uint256 actual, uint256 minimum) private pure {
         if (actual < minimum) {
             revert InvalidSignatureLength(actual, minimum);
+        }
+    }
+
+    function _verifySignerSignature(
+        ISafe safe_,
+        address signer,
+        bytes16 signerRoot,
+        uint32 signerEpoch,
+        bytes32 digest,
+        bytes calldata signature
+    ) internal view {
+        bytes11 publicSeed = BgsCc127Verifier.derivePublicSeed(
+            keyChainId, address(safe_), address(this), signer, signerEpoch
+        );
+        if (!BgsCc127Verifier.verify(publicSeed, signerRoot, signerEpoch, digest, signature)) {
+            revert InvalidPqSignature(signer, digest);
         }
     }
 
@@ -448,19 +530,14 @@ abstract contract PQGuardBase is IGuard, IPQGuardVerifier {
                     _requireLength(signatures.length, safeSignaturesEnd + postQuantumLength);
                     postQuantumStart = signatures.length - postQuantumLength;
                 }
-                uint32 signerEpoch = packed.epoch();
-                bytes11 publicSeed = BgsCc127Verifier.derivePublicSeed(
-                    keyChainId, address(safe_), address(this), currentOwner, signerEpoch
+                _verifySignerSignature(
+                    safe_,
+                    currentOwner,
+                    signerRoot,
+                    packed.epoch(),
+                    digest,
+                    signatures[postQuantumStart:postQuantumStart + BgsCc127Verifier.SIGNATURE_LENGTH]
                 );
-                if (!BgsCc127Verifier.verify(
-                        publicSeed,
-                        signerRoot,
-                        signerEpoch,
-                        digest,
-                        signatures[postQuantumStart:postQuantumStart + BgsCc127Verifier.SIGNATURE_LENGTH]
-                    )) {
-                    revert InvalidPqSignature(currentOwner, digest);
-                }
             }
         }
 
