@@ -6,18 +6,30 @@ Every non-contract Safe owner enrolled in the guard must supply a `BGS-CC-127` h
 
 ## Repository Map
 
-- `src/BgsCc127Verifier.sol`: `BGS-CC-127` verifier library (`1,332`-byte signatures, `164` `Keccak-256` calls for each signature). Its header comment is the complete definition of the scheme: the key structure, every hash input, and the signature layout. The `162` tree hashes run in inline `memory-safe` assembly that writes only to scratch space (`0x00..0x3f`).
+- `src/BgsCc127Verifier.sol`: `BGS-CC-127` verifier library (`1,716`-byte signatures, `181` `Keccak-256` calls for each signature). Its header comment is the complete definition of the scheme: the key structure, every hash input, and the signature layout. The `179` tree hashes run in inline `memory-safe` assembly that writes only to scratch space (`0x00..0x3f`).
 - `src/PQGuard.sol`:
   - `PQGuardBase`: guard for one Safe with `immutable safe`, `immutable fallbackHandler`, and `immutable keyChainId`. It stores each signer's `128`-bit root and `32`-bit epoch in one storage slot (`PackedSignerKey`), requires each new root to raise the epoch by exactly `1`, and verifies the `BGS-CC-127` signatures at the end of Safe's `signatures` bytes.
   - `PQGuardOnePointThree`, `PQGuardOnePointFourPointOne`, `PQGuardOnePointFive`: the guards for each Safe version. Each one fixes the `CREATE2` addresses of that version's `Safe` and `SafeL2` singletons, the accepted `SafeProxy` code hashes, and the accepted fallback handlers.
 - `src/PQFallbackHandler.sol`: fallback handlers without state that inherit Safe's `TokenCallbackHandler` and `ISignatureValidator`. A handler answers `ERC-1271` requests by calling both `safe.checkSignatures` and the guard's `verifySignatures`. Each Safe version has its own handler (`PQFallbackHandlerOnePointThree`, `PQFallbackHandlerOnePointFourPointOne`, `PQFallbackHandlerOnePointFive`), which passes to a signatory that is a contract the same bytes as Safe's `CompatibilityFallbackHandler` of that version, so a contract signature is valid under the paired handler exactly when it is valid under Safe's handler. Each handler also has the `simulate` function of Safe's handler, which gas estimation tools call through the Safe. It is a separate contract from the guard so that Safe's `FallbackManager` cannot forward an external call to `PQGuard.setRoot`. The guard accepts no other `ERC-1271` handler: Safe's `CompatibilityFallbackHandler` would accept a message with ECDSA signatures alone.
 - `src/SafeLib.sol`: Safe EIP-712 transaction and message hashing, and readers for the Safe's guard, fallback handler, and singleton.
 - `test/`: unit tests (`PQGuard.t.sol`) and Rust-to-Solidity cross-verification tests (`PQGuardEndToEnd.t.sol`) running against locally compiled Safe `v1.3.0`, `v1.4.1`, and `v1.5.0` bytecode (`test/fixtures/safe-artifacts.json`) and real Rust-generated signatures (`test/fixtures/pq-vectors.json`).
-- `signer/`: `pqguard-signer` Rust library and CLI (`alloy-primitives` with `asm-keccak`, `rayon`, `subtle`, `zeroize`). It derives the secrets of each key from a `32`-byte master seed and the key's chain ID, Safe, guard, signer, and epoch; builds a bucket cache file (about `16` KB of values that are not secret; the signer trusts the file after it checks the file against the root that you pass, so keep the file where only you can write); and signs digests of Safe transactions and `ERC-1271` messages.
+- `signer/`: `pqguard-signer` Rust library and CLI (`alloy-primitives` with `asm-keccak`, `rayon`, `subtle`, `zeroize`). It derives the secrets of each key from a `32`-byte master seed and the key's chain ID, Safe, guard, signer, and epoch; builds a bucket cache file (about `64` KB of values that are not secret; the signer trusts the file after it checks the file against the root that you pass, so keep the file where only you can write); and signs digests of Safe transactions and `ERC-1271` messages.
+- `analysis/`: Python scripts (`security_bounds.py` and `verify_bounds.py`) that compute the exact average coverage security of `BGS-CC-127` out to `65,536` signatures and certify the provable upper bound on the probability that an individual key drops below `127` bits at `256` signatures.
+
+## Parameter Choice (`BGS-CC-127`)
+
+`pqguard` uses a standalone `BGS-CC` key (no hypertree, `h = 0`) with `K = 2` independent coordinates, `b = 11` (`2,048` buckets per coordinate), `r = 6` routing layers per bucket, `u = 6` (`64` initial owner trees in layer `0`), `L = 5` (`32` leaves per owner tree), chain capacities `c = (0, 1, 1, 1, 1, 2)`, fixed codeword sum `E = 2` (`N = 11` codewords), and 32-bit rejection threshold `REJECTION_THRESHOLD = 60,188`.
+
+A standalone key cannot rely on average coverage security alone. In a SPHINCS+ hypertree, a key's forgery probability averages over millions of independent bottom keys. In a standalone key, Safe signatures are public on Ethereum, so an attacker can inspect every deployed key's signature history and target the single weakest key across all deployments. Inside a bucket, signatures that share an owner tree can splice routes and merge codewords across layers; choosing `K = 2` independent coordinates, `2,048` buckets per coordinate, `64` initial owners, `6` layers, and `11` codewords prevents chains of collisions across layers while keeping verification gas, signing time, and key generation time low:
+
+- **Tail security for individual keys at `Q = 256` signatures:** Exact average coverage security is `135.95` bits, and the provable probability that a random key drops below `127` bits after `256` signatures is at most `2.4 × 10^-12` (at most `5.9 × 10^-15` below `125` bits), as certified by `analysis/security_bounds.py`. Across `10^8` deployed key epochs, this keeps the probability of any single key falling below `127` bits well below `1%`, matching the `~10^-11` collision scale of the `88`-bit `publicSeed` at `10^8` keys. Counter exhaustion probability over `256` signatures is below `2^-61,956`.
+- **Graceful degradation past `Q = 256`:** Exact average coverage security remains `133.78` bits at `512` signatures, `131.44` bits at `1,024`, `128.79` bits at `2,048`, `125.57` bits at `4,096`, `121.39` bits at `8,192`, `115.76` bits at `16,384`, `108.19` bits at `32,768`, and `98.35` bits at `65,536`.
+- **Verification gas:** Each signature is `1,716` bytes and takes `181` `Keccak-256` calls (`72` chain steps, `107` node combines, `2` message and encoder hashes), with all `11` codewords packed into one `uint256` table and depth `0` unchained. Estimated marginal verification cost is `~109.8k` gas under EIP-7976 (`64` gas per calldata byte floor) and `~124.5k` gas under EIP-7976 combined with EIP-7667 (`10×` `KECCAK256` pricing).
+- **Signer and key generation speed:** Key generation and epoch rotation require `186,515,455` `Keccak-256` calls (`< 1` minute on a single Cortex-A720 core, `< 15` seconds on four cores) and write a `64` KB bucket cache (`4,096` bucket roots). Signing rebuilds `2` buckets (`91,070` hashes) and performs `~100,000` expected counter search hashes (`~191k` hashes total, `< 50` ms average on one Cortex-A720 core and `< 15` ms on four cores; a slow message at the 99.9th percentile takes `~782k` hashes).
 
 ## Design Highlights
 
-- **Signature encoding:** The last `k ⋅ 1,332` bytes of Safe's `signatures` argument are the `BGS-CC-127` signatures, in Safe's ascending owner address order. They must not overlap the bytes that Safe reads (the `65`-byte static parts and any `v == 0` contract signature payloads); bytes between the two regions are ignored. A signatory with a zero root supplies no post-quantum signature, and neither does a deployed contract whose code does not start with `0xef` and that signs with `v == 0` or `v == 1`.
+- **Signature encoding:** The last `k ⋅ 1,716` bytes of Safe's `signatures` argument are the `BGS-CC-127` signatures, in Safe's ascending owner address order. They must not overlap the bytes that Safe reads (the `65`-byte static parts and any `v == 0` contract signature payloads); bytes between the two regions are ignored. A signatory with a zero root supplies no post-quantum signature, and neither does a deployed contract whose code does not start with `0xef` and that signs with `v == 0` or `v == 1`.
 - **EIP-7702 and counterfactual contracts:** Under EIP-3541, deployed contracts cannot start with `0xef`; under EIP-7702, delegated EOAs hold `0xef0100 || target`. Treating all `0xef`-prefixed bytecode as non-contract ensures an attacker cannot bypass post-quantum checks by delegating a compromised EOA to an `ERC-1271` contract and signing with `v == 0`. Counterfactual contracts skip post-quantum verification once deployed if signing via `v == 0` or `v == 1`.
 - **Safe v1.5.0 modules:** `PQGuardOnePointFive` implements `ITransactionGuard` only (not `IModuleGuard`), because module transactions carry no owner signatures.
 - **Chain-ID changes:** `PQGuardBase` records `keyChainId = block.chainid` at deployment and derives every key for `keyChainId`, while Safe's `domainSeparator()` uses the current `block.chainid`. If a network changes its chain ID, enrolled owners keep their keys: they pass `guard.keyChainId()` to `--chain-id` and compute the Safe digest with the network's current chain ID. Every `uint256` chain ID is supported.
@@ -40,6 +52,13 @@ cd signer
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --release
+```
+
+### Security Analysis (`analysis/`)
+
+```sh
+python3 analysis/security_bounds.py
+python3 analysis/verify_bounds.py
 ```
 
 ## Installing a Guard on a Safe
@@ -73,7 +92,7 @@ pqguard-signer sign \
   --epoch 1 --cache owner-ep1.cache --expect-root "$ROOT" \
   --digest "$DIGEST" --append-to "$SAFE_SIGS"
 
-# 4. Verify a 1,332-byte signature off-chain
+# 4. Verify a 1,716-byte signature off-chain
 pqguard-signer verify \
   --chain-id "$KEY_CHAIN_ID" --safe "$SAFE" --guard "$GUARD" --signer "$OWNER" \
   --epoch 1 --root "$ROOT" --digest "$DIGEST" --signature "$PQ_SIG"

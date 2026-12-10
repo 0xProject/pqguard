@@ -11,37 +11,41 @@ pragma solidity =0.8.39;
 /// Key structure
 /// -------------
 /// A "value" is the leftmost 16 bytes of a Keccak-256 output. The public key is the 16-byte root
-/// of a height-10 binary Merkle tree (the "bucket tree") over 2¹⁰ = 1,024 buckets. Each bucket
-/// holds 10 layers of height-6 binary Merkle trees called "owner trees" (64 leaves each):
+/// formed by combining the roots of 2 independent coordinates (coordinate 0 on the left,
+/// coordinate 1 on the right). Each coordinate is a height-11 binary Merkle tree (the "bucket
+/// tree") over 2¹¹ = 2,048 buckets. Each bucket holds 6 layers (0..5) of height-5 binary Merkle
+/// trees called "owner trees" (32 leaves each):
 ///
-///   - Layer 0 has 4 owner trees. Their roots are the leaves of a height-2 binary Merkle tree
+///   - Layer 0 has 64 owner trees. Their roots are the leaves of a height-6 binary Merkle tree
 ///     (the "initial owner tree"), and the root of that tree is the bucket's leaf in the bucket
 ///     tree.
-///   - Layers 1..9 have 64 owner trees each.
+///   - Layers 1..5 have 32 owner trees each.
 ///   - Leaf `i` of every owner tree in layer ℓ combines the end of a secret 2-step hash chain
 ///     (the "guard chain" of that leaf) with the root of owner tree `i` in layer ℓ + 1, or with
-///     16 zero bytes in layer 9. All owner trees of one layer therefore share the owner trees of
+///     16 zero bytes in layer 5. All owner trees of one layer therefore share the owner trees of
 ///     the next layer.
-///   - Inside an owner tree, a node at depth d ∈ {1..5} passes through a 1-step hash chain (its
-///     "node chain") before it is combined with its sibling. Depth 5 holds the 64 leaves. Depth 0
+///   - Inside an owner tree, a node at depth d ∈ {1..4} passes through a 1-step hash chain (its
+///     "node chain") before it is combined with its sibling. Depth 4 holds the 32 leaves. Depth 0
 ///     holds the two children of the root and has no chain.
 ///
 /// What a signature selects and reveals
 /// ------------------------------------
-/// The encoder hash of the message selects one bucket, one owner tree of layer 0, one leaf index
-/// per layer, and one codeword per layer. The leaf index selected in layer ℓ is also the index of
-/// the owner tree used in layer ℓ + 1. A codeword e = (e₁, ..., e₆) gives the number of chain
-/// steps that the verifier performs on the revealed values of one layer: e_d ∈ {0, 1} steps on
-/// the sibling at depth d ∈ {1..5}, and e₆ ∈ {0, 1, 2} steps on the guard value. The signer
-/// reveals each value that many steps before the end of its chain. Every codeword has
-/// e₁ + ... + e₆ = 3, which leaves the 25 codewords of `CODEWORD_TABLE`. Chains only run forward
-/// and all codewords have the same sum, so the values revealed for one codeword cannot be
-/// advanced to fit a different codeword.
+/// The encoder hash of the message selects, for each of the 2 coordinates (0 and 1), one bucket,
+/// one owner tree of layer 0, one leaf index per layer, and one codeword per layer. Within each
+/// coordinate, the leaf index selected in layer ℓ is also the index of the owner tree used in
+/// layer ℓ + 1. A codeword e = (e₁, ..., e₅) gives the number of chain steps that the verifier
+/// performs on the revealed values of one layer: e_d ∈ {0, 1} steps on the sibling at depth
+/// d ∈ {1..4}, and e₅ ∈ {0, 1, 2} steps on the guard value. The signer reveals each value that
+/// many steps before the end of its chain. Every codeword has e₁ + ... + e₅ = 2, which leaves the
+/// 11 codewords of `CODEWORD_TABLE`. Chains only run forward and all codewords have the same sum,
+/// so the values revealed for one codeword cannot be advanced to fit a different codeword.
 ///
-/// For each layer from 9 down to 0 the verifier finishes the guard chain, combines the guard
-/// chain end with the owner tree root computed for the layer below (16 zero bytes at layer 9),
-/// and climbs the owner tree with the 6 revealed siblings. It then climbs the initial owner tree
-/// and the bucket tree and compares the result with the root.
+/// For each coordinate (0 then 1), for each layer from 5 down to 0, the verifier finishes the
+/// guard chain, combines the guard chain end with the owner tree root computed for the layer
+/// below (16 zero bytes at layer 5), and climbs the owner tree with the 5 revealed siblings. It
+/// then climbs the initial owner tree and the bucket tree to obtain the coordinate root. Finally,
+/// it combines coordinate 0's root (left) with coordinate 1's root (right) and compares the result
+/// with the root.
 ///
 /// Hash inputs
 /// -----------
@@ -60,18 +64,20 @@ pragma solidity =0.8.39;
 /// A position is a 32-bit big-endian word that is unique for each chain step and each node of
 /// one key (fields listed from the most significant bit):
 ///
-///   chain step:    bucket (10) || layer (4) || owner (6) || chain (1) || node (7) || step (2)
-///                  || zero (2)
-///       chain = 0: guard chain of leaf `node` ∈ {0..63}; `step` ∈ {1, 2} is the step produced.
+///   chain step:    coord (1) || bucket (11) || layer (3) || owner (6) || chain (1) || node (6)
+///                  || step (2) || zero (2)
+///       chain = 0: guard chain of leaf `node` ∈ {0..31}; `step` ∈ {1, 2} is the step produced.
 ///       chain = 1: node chain of the owner tree node with heap index `node` = 2^(d + 1) + i,
-///                  where d ∈ {1..5} is its depth and i its index at that depth; `step` = 1.
-///   node combine:  tree (2) || fields (30)
-///       tree = 0:  leaf of an owner tree: bucket (10) || layer (4) || owner (6) || leaf (6)
-///                  || zero (4)
-///       tree = 1:  inner node of an owner tree: bucket (10) || layer (4) || owner (6)
-///                  || parent (6) || zero (4)
-///       tree = 2:  node of the initial owner tree: bucket (10) || parent (2) || zero (18)
-///       tree = 3:  node of the bucket tree: parent (10) || zero (20)
+///                  where d ∈ {1..4} is its depth and i its index at that depth; `step` = 1.
+///   node combine:  tree (3) || fields (29)
+///       tree = 0:  leaf of an owner tree: coord (1) || bucket (11) || layer (3) || owner (6)
+///                  || leaf (5) || zero (3)
+///       tree = 1:  inner node of an owner tree: coord (1) || bucket (11) || layer (3)
+///                  || owner (6) || parent (5) || zero (3)
+///       tree = 2:  node of the initial owner tree: coord (1) || bucket (11) || parent (6)
+///                  || zero (11)
+///       tree = 3:  node of the bucket tree: coord (1) || parent (11) || zero (17)
+///       tree = 4:  key root combining coordinate 0 (left) and coordinate 1 (right): zero (29)
 ///       `parent` is the heap index of the node that the hash produces (1 is the tree's root, and
 ///       the children of node p are 2p and 2p + 1).
 ///
@@ -81,29 +87,37 @@ pragma solidity =0.8.39;
 ///
 ///   bits 255..224  rejection field; the signature is invalid unless it is below
 ///                  `REJECTION_THRESHOLD`
-///   bits 223..214  bucket
-///   bits 213..212  owner tree of layer 0
-///   bits 211..152  leaf index of layers 0..9, 6 bits each, layer 0 in the highest bits
-///   bits 151..105  codeword integer; the signature is invalid unless it is below
-///                  `CODEWORD_SPACE`; its base-25 digits, least significant first, are the
-///                  `CODEWORD_TABLE` indices of layers 0..9
-///   bits 104..0    unused
+///   bits 223..213  bucket of coordinate 0
+///   bits 212..207  owner tree of layer 0 of coordinate 0
+///   bits 206..177  leaf index of layers 0..5 of coordinate 0, 5 bits each, layer 0 highest
+///   bits 176..166  bucket of coordinate 1
+///   bits 165..160  owner tree of layer 0 of coordinate 1
+///   bits 159..130  leaf index of layers 0..5 of coordinate 1, 5 bits each, layer 0 highest
+///   bits 129..88   codeword integer; the signature is invalid unless it is below
+///                  `CODEWORD_SPACE`; its 12 base-11 digits, least significant first, are the
+///                  `CODEWORD_TABLE` indices of coordinate 0 layers 0..5 (digits 0..5) followed
+///                  by coordinate 1 layers 0..5 (digits 6..11)
+///   bits 87..0     unused
 ///
 /// The signer searches for the lowest counter whose encoder word passes both checks.
 ///
-/// Signature wire layout (1,332 bytes)
+/// Signature wire layout (1,716 bytes)
 /// -----------------------------------
 ///   Offset        Width    Field
 ///   0..3          4 B      counter (big-endian)
 ///   4..19         16 B     salt
-///   20..1139      1,120 B  layers 9 down to 0, 112 B per layer:
-///                            guard value (16 B) || siblings at depths 5 down to 0 (6 ⋅ 16 B)
-///   1140..1171    32 B     siblings in the initial owner tree, lowest level first
-///   1172..1331    160 B    siblings in the bucket tree, lowest level first
+///   20..595       576 B    coordinate 0, layers 5 down to 0, 96 B per layer:
+///                            guard value (16 B) || siblings at depths 4 down to 0 (5 ⋅ 16 B)
+///   596..691      96 B     coordinate 0, siblings in the initial owner tree, lowest level first
+///   692..867      176 B    coordinate 0, siblings in the bucket tree, lowest level first
+///   868..1443     576 B    coordinate 1, layers 5 down to 0, 96 B per layer:
+///                            guard value (16 B) || siblings at depths 4 down to 0 (5 ⋅ 16 B)
+///   1444..1539    96 B     coordinate 1, siblings in the initial owner tree, lowest level first
+///   1540..1715    176 B    coordinate 1, siblings in the bucket tree, lowest level first
 ///
 /// Memory use
 /// ----------
-/// The 162 chain step and node combine hashes run in inline assembly and write only to Solidity's
+/// The 179 chain step and node combine hashes run in inline assembly and write only to Solidity's
 /// scratch space (bytes 0x00..0x3f). The climb of each fixed-height tree is written out level by
 /// level, because a Yul loop or function call would add jumps to each of those hashes.
 ///

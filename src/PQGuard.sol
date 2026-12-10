@@ -106,14 +106,14 @@ contract EvmVersionDummy {
 /// ----------------
 /// Safe reads the first `threshold * 65` bytes of `signatures` and the `v == 0` contract
 /// signature payloads that those bytes point to. Safe ignores all other bytes. The post-quantum
-/// signatures are the last `k * 1,332` bytes: one for each signatory that needs one, in the
+/// signatures are the last `k * 1,716` bytes: one for each signatory that needs one, in the
 /// ascending signatory order that Safe requires. They must not overlap the bytes that Safe reads.
 /// Bytes between the two regions are ignored.
 ///
-///   0           staticEnd         safeSignaturesEnd      length - k * 1,332               length
+///   0           staticEnd         safeSignaturesEnd      length - k * 1,716               length
 ///   ┌───────────┬─────────────────┬──────────────────────┬───────────┬─────┬───────────────┐
 ///   │ static    │ v == 0 payloads │ ignored              │ PQ sig 0  │ ... │ PQ sig k - 1  │
-///   │ parts     │ (0+ bytes)      │ (0+ bytes)           │ 1,332 B   │     │ 1,332 B       │
+///   │ parts     │ (0+ bytes)      │ (0+ bytes)           │ 1,716 B   │     │ 1,716 B       │
 ///   └───────────┴─────────────────┴──────────────────────┴───────────┴─────┴───────────────┘
 ///
 /// Contracts and EIP-7702
